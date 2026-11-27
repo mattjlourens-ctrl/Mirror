@@ -23,7 +23,8 @@ import trimesh
 from image_to_3d.errors import MeshBuildError
 
 CHORD_TOLERANCE_CM = 0.005    # largest gap between a face and the true curve
-ON_PLANE_TOLERANCE_CM = 1e-3  # closer than this counts as on a plane, avoiding slivers
+ON_PLANE_TOLERANCE_CM = 1e-3
+REPEATED_POINT_CM = 1e-6      # outline points closer than this are one point  # closer than this counts as on a plane, avoiding slivers
 
 
 def wrap_offset(x, frame_width, depth):
@@ -94,14 +95,36 @@ def _extrude_polygon(polygon, thickness):
     return trimesh.creation.extrude_triangulation(vertices, indices.reshape(-1, 3), thickness)
 
 
-def build_curved_frame(polygons_cm, thickness, depth):
-    """Front frame mesh: front surface at Z = f(x), rear surface `thickness` behind it."""
-    mesh = trimesh.util.concatenate([_extrude_polygon(polygon, thickness)
+def _extrude_closed(polygon, thickness):
+    """_extrude_polygon, retried without collinear vertices if the prism isn't closed.
+
+    Two outline vertices a hair apart (the mitred grow in mask_to_polygons can
+    leave them) or three collinear ones can become a zero-area triangle, which
+    leaves a hole in the cap. Merging points closer than REPEATED_POINT_CM and
+    dropping exactly-collinear vertices moves the outline by at most that much;
+    it is only done when needed, so other outputs stay byte-identical.
+    """
+    prism = _extrude_polygon(polygon, thickness)
+    if prism.is_volume:
+        return prism
+    cleaned = shapely.remove_repeated_points(polygon, REPEATED_POINT_CM)
+    return _extrude_polygon(cleaned.simplify(0, preserve_topology=True), thickness)
+
+
+def build_curved_frame(polygons_cm, thickness, depth, frame_width=None):
+    """Front frame mesh: front surface at Z = f(x), rear surface `thickness` behind it.
+
+    frame_width -- the width the wrap curve spans; defaults to the polygons' own
+                   width. Parts inside the frame (lenses) pass the frame's width
+                   so they follow the same curve.
+    """
+    mesh = trimesh.util.concatenate([_extrude_closed(polygon, thickness)
                                      for polygon in polygons_cm])
     vertices = mesh.vertices.copy()
     vertices[:, 2] -= thickness
     faces = mesh.faces
-    frame_width = np.ptp(vertices[:, 0])
+    if frame_width is None:
+        frame_width = np.ptp(vertices[:, 0])
     if depth > 0:
         for plane_x in _split_positions(frame_width, depth):
             vertices, faces = split_faces_at_x(vertices, faces, plane_x)

@@ -10,6 +10,7 @@ Technical reference for Mirror's two halves: the live try-on app and the `image_
 - [Occlusion](#occlusion)
 - [Mesh renderer](#mesh-renderer)
 - [Image to 3D](#image-to-3d)
+- [Generation reliability](#generation-reliability)
 - [Appearance from the photo](#appearance-from-the-photo)
 - [GLB format](#glb-format)
 - [Generator options](#generator-options)
@@ -87,7 +88,7 @@ Per frame, `mesh_renderer.py`:
 
 ## Image to 3D
 
-`image_to_3d` converts a frontal PNG or JPG of glasses on a white or transparent background into a GLB. It is deterministic and uses no machine learning, depth estimation or network services: the same input and options give a byte-identical file. It imports nothing from the live app.
+`image_to_3d` converts a PNG or JPG of glasses (frontal or moderately angled, on a plain white, grey, tinted, gradient or transparent backdrop) into a GLB. It is deterministic and uses no machine learning, depth estimation or network services: the same input and options give a byte-identical file. It imports nothing from the live app.
 
 | Part | Source |
 |---|---|
@@ -109,7 +110,10 @@ Per frame, `mesh_renderer.py`:
 
 | Module (`image_to_3d/`) | Responsibility |
 |---|---|
-| `segmentation.py` | Image loading, background separation, opening cleanup |
+| `segmentation.py` | Image loading, background separation (white/alpha and fitted backdrop model), opening cleanup, tinted-lens and rim-gap repairs |
+| `analysis.py` | Plausibility checks on a silhouette: lens pair, extra openings, continuity, proportions |
+| `pose.py` | Roll/yaw estimation from lens symmetry, perspective rectification, one-sided trimming |
+| `recovery.py` | Bounded candidate search, selection, and error categories |
 | `mesh.py` | Polygon tracing, pixel ↔ cm mapping, flat extrusion, GLB writing |
 | `curvature.py` | Wrap curve and curved front frame |
 | `sweep.py`, `temples.py` | Béziers, swept tubes, temples |
@@ -118,6 +122,53 @@ Per frame, `mesh_renderer.py`:
 | `appearance.py` | Texture, UVs, estimated colours and materials |
 | `assembly.py` | Assembling parts and exporting the GLB |
 | `pipeline.py`, `mirror_image_to_3d.py` | Conversions and the command line |
+
+## Generation reliability
+
+`convert_image_to_glasses` runs a bounded recovery pipeline (`recovery.py`); `recover=False` runs the original single pass. Everything is classical image processing and geometry.
+
+1. **Original segmentation first.** Alpha, or darker than white. If its silhouette passes every check in `analysis.py` with no warning that another segmentation could fix, it is used unchanged, so clean frontal packshots give the same model as before.
+2. **Backdrop model.** Otherwise a quadratic colour surface per Lab channel is fitted robustly to the image border (computed once). Pixels are thresholded at 0.5, 0.35, 0.22 and 0.65 of the frame's contrast against it, stopping at the first clean result. Hysteresis admits half-threshold pixels only where they touch confident ones. That keeps anti-aliased thin rims without growing into attached shadows. A border that doesn't match one plain backdrop (under 60% of it, or noise above 8 Lab units) is refused as `background_not_separable`.
+3. **Repairs.** These run on every candidate that failed because two lenses weren't resolved, or because the silhouette was stretched to implausible proportions (as photographed temples do). Each repair proposal is scored by the same checks, and the best one wins.
+   - *Photographed temples* (`arms.py`). In a three-quarter packshot the temples run from the hinges towards the camera. Traced with the front they stretch the silhouette, and an arm in front of a lens cuts its opening in two. The repair measures each frame pixel's distance from the large openings (lenses or pieces of lenses). It removes thin, elongated parts (≥ 3× longer than thick, at most a quarter of the lens size thick) lying more than 0.4 lens sizes from any opening. Two openings are then merged only when what separates them is a thin straight band as thick as a removed arm (0.5–1.6×), within 20° of its direction and lined up with its cut end. The pieces must lie on opposite sides of the band, and their convex hull may hold no more than 5% other frame material. The arm stub between the merged lens and the cut goes, the hinge end stays. If no arm is found, or the band isn't one, nothing is proposed.
+   - *Tinted lenses* are carved out when two large, enclosed regions differ in colour from a rim colour sampled at the outline.
+   - *Dark lenses* (`find_dark_lenses`) handle sunglasses whose lenses are nearly as dark as the frame, where the rim sample is unreliable because of gloss highlights. The interior of the silhouette (3 px in from its edge) is split by Otsu on Lab lightness, both ways round ("lighter" and "darker" lenses), plus a third proposal from closed Canny contours on edge-preserving smoothed L. A split counts only when the classes are at least 5 L apart and well separated (between-class variance ≥ 0.45 of the total).
+   - Candidate regions must form a side-by-side pair, each at least 3% of the bounding box. Each region is completed to its convex hull only within the silhouette's interior (area growth ≤ 1.3×), which fills a temple seen through the lens without inventing material outside the frame.
+   - Each proposed lens must be enclosed by frame, have at least 60% of its outline on a visible Canny edge, and leave a rim at least 2 px wide. A proposal failing any of these is logged as "lens evidence too weak" and discarded. If no proposal passes, the photo fails with `lens_openings_unresolved` rather than an opening being invented.
+   - *Rim gaps* are closed with a disk 1.5% of the frame width.
+4. **Checks.** A candidate is fatal unless it has two side-by-side, lens-sized openings of similar size and height, glasses proportions (width/height 1.4–5.5), and lenses spanning most of the width. It also must not run into the image edges. A large gap below the lens line (a shadow joined to the frame) is fatal too. Extra openings, separate pieces, unjoined lenses and uneven end pieces are warnings that lower the score.
+5. **Pose.** Pose is modelled as a planar homography with three terms: roll, a vertical shear, and a perspective term for yaw. The shear (|dy/dx| ≤ 0.3) models a camera above or below the frame combined with yaw. That tilts the line through the lens centres without the frame being rolled, so levelling it as roll would shave the rims. The tilt is tried both as roll and as shear. For each, a 37-point grid over the perspective term is followed by a joint Nelder–Mead refinement of all three terms, maximising the IoU of the mirrored left lens with the right. One photo can't separate frame width from yaw, so the horizontal foreshortening uses an assumed focal length of 1.5 frame widths. It is clamped at 35°, and the yaw range for focal lengths of 1–3 widths is logged. If no yaw makes the lenses match (IoU < 0.7), the photo is kept as photographed. The photo is warped with the same homography, so the texture stays registered to the rectified outline. That registration is only as good as the planar assumption, and the report labels it `approximate (perspective-rectified photo)`.
+6. **One-sided trimming.** Once the lenses match, the mirror image is used to remove material that can't belong to a symmetric front:
+   - material that only one side has (a temple in a 3/4 view, a tag);
+   - material lying where the other lens is open;
+   - the far temple. It crosses the mirror axis behind the brow, so part of it is its own mirror image. Thin, elongated parts (no thicker than 1.5 rim widths, at least 3× longer than thick) are removed when they lie more than 2 rim widths from a lens, or more than 1.25 rim widths away and less than half covered by their mirror image. A horizontal brow is covered by its mirror image, so it stays.
+   - small pieces (under 5% of the frame) that hang on by a neck and come loose when the frame is eroded by half a rim width.
+
+   A tolerance band means rims are never thinned, and at most 30% of the silhouette can go.
+7. **Geometry with fallback.** The best candidate is assembled and validated. If that fails, up to two runners-up are tried.
+
+Failures raise a subclass of the original errors, each with a `code` and `stage`: `background_not_separable`, `no_glasses_found`, `lens_openings_unresolved`, `unsupported_image`, `reconstruction_failed`, `model_validation_failed` and `texture_failed`. The backend shows a short message per code and logs the full `GenerationReport` (attempts, scores, pose, timings) when `MIRROR_LOG_LEVEL=INFO`.
+
+**Regression suite.** `tests/regression_images.py` builds 32 deterministic fixtures. 21 are the one real photo (`glasses.jpg`) under controlled changes:
+- grey, off-white and gradient backdrops;
+- soft and dense shadows;
+- JPEG quality 30 and lens glare;
+- a transparent cut-out;
+- 18–35° yaw, roll, a 3/4 view with a temple, and a tag over one end;
+- tinted lenses: dark grey, nearly black, with reflections, and at 25° yaw. The light through each lens is multiplied by the tint, so the temples show through darker, as they do in real sunglasses.
+
+11 are drawn frames or non-glasses images. One of them is sunglasses whose lenses exactly match the frame, which must be refused.
+
+The real product photos that originally failed are not redistributable, so they are not in the repository. `RealSunglassesTests` runs them when they are placed in the git-ignored `tests/fixtures/private/` folder, as `sunglasses_three_quarter.jpg` and `sunglasses_front.jpg`, and skips otherwise. Run `uv run python -m tools.generation_report` to compare both paths under the same checks:
+
+| | Original single pass | Recovery pipeline |
+|---|---|---|
+| Fixtures meeting expectations | 9 / 32 | 32 / 32 |
+| Derived from the real photo | 4 / 21 | 21 / 21 |
+| Clean frontal photos | 0.35–0.52 s | 0.30–0.54 s |
+| Photos needing the backdrop model, lens repair or rectification | 0.02–1.05 s (failed or wrong) | 0.47–1.90 s |
+
+Median stage times with recovery: decode 0.01 s, segmentation 0.21 s, pose 0.12 s, geometry 0.21 s, texture 0.05 s, export 0.06 s. They come from a single run on a busy development laptop. The joint pose refinement made the pose stage slower than before, and timings vary between runs by up to about 2×. These fixtures pin known failure modes. They are not evidence of coverage for real-world photography in general, and more real product photos should be added as fixtures when legitimately available.
 
 ## Appearance from the photo
 
@@ -128,7 +179,16 @@ Per frame, `mesh_renderer.py`:
 
 ## GLB format
 
-One named node per part: `front_frame`, `left_temple`, `right_temple`, `left_hinge`, `right_hinge`, and optionally `bridge`, `left_nose_pad`, `right_nose_pad`. It is an assembly of closed shells that overlap at joints, not a single watertight solid.
+One named node per part: `front_frame`, `left_temple`, `right_temple`, `left_hinge`, `right_hinge`, and optionally `bridge`, `left_nose_pad`, `right_nose_pad`, `left_lens`, `right_lens`.
+
+**Tinted lenses.** In a product photo a lens looks dark because it passes only part of the backdrop's light, so `estimate_lens_tint` measures *transmission*, not a surface colour. It takes the median of each opening (4 px inside the rim) and divides it, in linear light, by the backdrop just outside the frame. A lens is tinted when both openings pass under 60% of the backdrop's luminance; clear lenses pass about 100% on any backdrop, so they get no lens parts and the model is unchanged.
+
+The lenses (`left_lens`, `right_lens`, 1.2 mm curved plates) are exported as an absorber, for "over" compositing onto whatever is behind them:
+- base colour **black** and metallic 0, so scene and environment light can't turn the lens into a lit grey layer;
+- **opacity** = 1 − the smallest transmission channel (clamped to 0.3–0.96): the share of light blocked;
+- **emissive** = the colour cast (transmission − that minimum) / opacity, in linear RGB. Over a white background this reproduces the photographed lens colour exactly. A grey lens has none; a brown or green one keeps its hue regardless of lighting.
+
+Only the smooth dielectric surface reflection still responds to light, as on real glass. The earlier material (the photo's sRGB grey written as a linear base colour at 75% opacity, then lit) rendered lighter than the skin behind it: an effective transmission of 1.4 on the website, against 0.08–0.12 now and 0.07 measured in the photo. The desktop renderer has no transparency and draws the lenses opaque black. It is an assembly of closed shells that overlap at joints, not a single watertight solid.
 
 The file is in metres, as glTF specifies. The origin is the centre of the frame front, X runs towards the screen-right lens, Y up, and Z forward. `front_frame` carries UVs and its texture embedded as a PNG in the binary buffer, so the file works without the original photo. Every part has its own PBR material. Blender imports it with the texture correctly oriented. No smooth normals are exported.
 
@@ -187,7 +247,8 @@ Texturing adds about 10% to the mesh render. The wireframe renders in about 2 ms
 ## Detailed limitations
 
 - **Geometry is estimated.** Only the outline comes from the photo. Depth, curvature, temples and hinges are parametric defaults. The front is a uniform-thickness sheet with square edges.
-- **Input requirements.** Photos must be frontal, with a white or transparent background. Dark lenses become solid, and white frames on white can't be separated. Opening cleanup can remove thin real details.
+- **Input requirements.** The backdrop must be plain: white, grey, tinted, a gentle gradient or transparent. Busy or textured backgrounds are refused. Yaw up to about 50° is rectified (tested to 35°); beyond about 60° the far lens is too foreshortened and the photo is refused. Rectification assumes a planar, symmetric front and an assumed focal length, so frame height relative to width can be off by a few percent on angled photos. Dark lenses are opened only when there is evidence for a boundary: a lightness difference of at least 5 L between lens and rim, backed by a visible closed edge. Lenses indistinguishable from the frame are refused. Where a temple is seen through a dark lens, the convex completion can leave a small chamfer at a lens corner. On strongly angled photos, the texture can pick up a sliver of a hinge stud or backdrop at the near end piece. Lens tint is one flat colour: gradient tints, mirror coatings and photographed reflections are not reproduced on the lens. Frames with almost no contrast against the backdrop (about 5 Lab units, e.g. clear acetate on grey) can't be separated. A frame that touches three or four photo edges is accepted when it covers under 35% of the border (a tight product crop); more than that is treated as background leaking into the silhouette. Photographed temples are separated only when they leave the front region as thin elongated parts; a temple lying entirely in front of the frame, or one too thick to tell from the rim, is not. Partial lens arcs are not completed: a lens whose rim is broken in every candidate segmentation is still refused. Opening cleanup can remove thin real details.
+- **Occlusion.** Something covering an end piece or lens is trimmed using the mirrored side, but where it covers the rim itself, the rim keeps the occluder's colour in the texture.
 - **Appearance.** Photographed lighting is baked into the front texture. Edge highlights brighter than the background threshold are lost with the background. Unseen surfaces are estimates, and the temples are a single colour.
 - **Fit and tracking.** The focal length is estimated, pose is solved against an average face, and there's no smoothing between frames. All models share one attachment offset, and fits aren't saved with a model.
 - **Occlusion.** The head proxy has no ears or hair. The 320 px depth buffer makes temple cut-off lines slightly blocky at high resolutions.

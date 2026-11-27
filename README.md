@@ -27,7 +27,7 @@ Product photo ──► Outline and openings ──► 3D geometry ──► Pho
 Webcam ──► Face landmarks ──► Head pose ──► Place model on face ──► Render with depth and occlusion
 ```
 
-1. **Segment the photo:** the glasses are separated from a white or transparent background.
+1. **Segment the photo:** the glasses are separated from a plain backdrop (white, grey, tinted, gradient or transparent). Shadows are rejected, and angled views are rectified using lens symmetry. Dark sunglasses lenses are found from lightness and edge evidence and exported as translucent tinted lens parts. Implausible results are refused with a specific reason ([details](docs/ARCHITECTURE.md#generation-reliability)).
 2. **Trace the outline:** the frame outline and lens openings are traced into polygons; temples visible through the lenses are removed.
 3. **Generate geometry:** the outline is triangulated, extruded and curved to wrap around the face. Temples are swept along Bézier curves, and hinges are added. Every part is validated before export.
 4. **Transfer appearance:** each point on the front maps back to its pixel in the photo. Sides, back and temples get estimated colours.
@@ -161,6 +161,8 @@ Mirror/
 ├── frontend/                 # Next.js website
 ├── image_to_3d/              # Photo → 3D model generator (independent of the live app)
 │   ├── segmentation.py       #   Background removal and opening cleanup
+│   ├── analysis.py, pose.py  #   Plausibility checks; pose estimation and rectification
+│   ├── recovery.py           #   Bounded candidate search and error categories
 │   ├── mesh.py, curvature.py #   Outline tracing, extrusion and frame curvature
 │   ├── temples.py, hinges.py #   Temples, hinges and nose supports
 │   ├── appearance.py         #   Texture, UV mapping and estimated materials
@@ -193,12 +195,11 @@ The Python suite has 610 tests, and all pass. The frontend tests check the brows
 - **Approximate fit:** the camera focal length is estimated, pose is solved against an average face, and there is no smoothing between frames.
 - **Simplified occlusion:** the head shape behind the face has no ears or hair.
 - **Website:** many retailers block automated access or build their pages with JavaScript, so product links often fall back to uploading a photo. Browser try-on has been tested with a simulated camera only; real-webcam testing is still needed (see [frontend/README.md](frontend/README.md#live-try-on)).
-- **Rendering and performance:** about 26 fps at 640×480 and 16 fps at 1280×720 in testing on a busy machine. There's no lens or transparency rendering yet.
+- **Rendering and performance:** about 26 fps at 640×480 and 16 fps at 1280×720 in testing on a busy machine. The desktop renderer draws tinted lenses opaque; the website renders their transparency.
 
 **Possible improvements** (not yet implemented)
 
 - Saving a calibrated fit with each model
 - Pose smoothing and faster rendering at higher resolutions
 - Lens rendering and richer materials
-- Support for photos with non-white backgrounds
 - A glasses catalogue

@@ -4,3 +4,6 @@ __pycache__/
 .DS_Store
 *.pyc
 image_to_3d/output/
+
+# Real product photos used by local tests; not redistributable, so never committed.
+tests/fixtures/private/

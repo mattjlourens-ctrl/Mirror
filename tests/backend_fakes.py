@@ -21,6 +21,12 @@ def mirrored_photo_bytes():
     return cv2.imencode(".jpg", cv2.flip(cv2.imread(str(PHOTO_PATH)), 1))[1].tobytes()
 
 
+def angled_photo_bytes():
+    """The sample photo seen at about 30 degrees: usable, but not a front view."""
+    from tests.regression_images import _yaw
+    return cv2.imencode(".jpg", _yaw(cv2.imread(str(PHOTO_PATH)), 30))[1].tobytes()
+
+
 def side_view_bytes():
     """A long thin bar on white, like an arm seen from the side: not a front view."""
     image = np.full((300, 900, 3), 255, np.uint8)

@@ -1,7 +1,9 @@
 """Validating source photos and judging whether they show glasses from the front.
 
-The front-view check is plain geometry on the same segmentation the generator
-uses: a clean background, two lens openings, and a wide, short silhouette.
+The front-view check is plain geometry on the same segmentation and
+plausibility checks the generator uses (image_to_3d.recovery): a plain
+backdrop, two lens openings, and a wide, short silhouette. Moderately angled
+views pass, since the generator can rectify them.
 """
 import hashlib
 import io
@@ -14,16 +16,16 @@ from PIL import Image, UnidentifiedImageError
 
 from backend.errors import InvalidImage
 from image_to_3d.errors import ImageToMeshError
-from image_to_3d.mesh import mask_to_polygons
 from image_to_3d.pipeline import DEFAULT_OPENING_CLEANUP
-from image_to_3d.segmentation import SegmentationConfig, remove_opening_intrusions, segment_glasses
+from image_to_3d.recovery import select_silhouettes
+from image_to_3d.segmentation import BackgroundEvidence, SegmentationConfig
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 JPEG_SIGNATURE = b"\xff\xd8\xff"
 MIN_SIDE = 64
 
 # Front-view thresholds, from typical retailer packshots.
-MIN_BACKGROUND_BORDER = 0.9  # share of the image border that is background
+MIN_BACKGROUND_BORDER = 0.75  # share of the image border that is background (tight crops give some to the frame)
 MIN_ASPECT, MAX_ASPECT = 1.6, 4.5  # silhouette width / height
 MIN_WIDTH_SHARE = 0.3        # silhouette width / image width
 SEGMENTATION = SegmentationConfig(adaptive_white=True)
@@ -92,9 +94,11 @@ class FrontViewAssessment:
     openings: int
     aspect: float
     background: float
+    symmetry: float = 0.0  # mirror IoU of the lens openings: about 1 in a front view
 
 
 UNSUITABLE = FrontViewAssessment(False, 0.0, 0, 0.0, 0.0)
+FRONTAL_SYMMETRY = 0.85  # lens openings this alike: the photo is a front view
 
 
 def _background_share(image):
@@ -123,13 +127,17 @@ def assess_front_view(source):
     background = _background_share(image)
     if image.ndim == 2:
         image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+    if background < MIN_BACKGROUND_BORDER:
+        # Not light: a plain grey or tinted backdrop the generator can model also counts.
+        try:
+            background = max(background, BackgroundEvidence(image).border_inlier_fraction)
+        except ImageToMeshError:
+            pass
     try:
-        mask = remove_opening_intrusions(segment_glasses(image, SEGMENTATION), DEFAULT_OPENING_CLEANUP)
-        polygons = mask_to_polygons(mask)
+        best = select_silhouettes(image, SEGMENTATION, DEFAULT_OPENING_CLEANUP, correct_pose=False)[0]
     except (ImageToMeshError, ValueError):
-        return FrontViewAssessment(False, 0.0, 0, 0.0, background)
-    if not polygons:
-        return FrontViewAssessment(False, 0.0, 0, 0.0, background)
+        return FrontViewAssessment(False, 0.0, 0, 0.0, round(background, 3))
+    mask, polygons = best.mask, best.analysis.polygons
 
     openings = sum(len(polygon.interiors) for polygon in polygons)
     ys, xs = np.nonzero(mask)
@@ -140,7 +148,10 @@ def assess_front_view(source):
 
     suitable = bool(background >= MIN_BACKGROUND_BORDER and openings >= 2
                 and MIN_ASPECT <= aspect <= MAX_ASPECT and width_share >= MIN_WIDTH_SHARE)
-    # Typical front views are about 2.8 times wider than tall.
-    score = (2.0 * (openings == 2) + background + max(0.0, 1.0 - abs(aspect - 2.8) / 2.8)
-             + min(width_share, 0.9))
-    return FrontViewAssessment(suitable, round(score, 4), openings, round(aspect, 3), round(background, 3))
+    # A front view shows two matching lens openings. (The silhouette's aspect
+    # ratio is no guide: frames range from about 2 to 4 times wider than tall,
+    # and angled shots of a wide frame land in the same range.)
+    symmetry = float(best.analysis.symmetry)
+    score = 2.0 * (openings == 2) + background + 2.0 * symmetry + min(width_share, 0.9)
+    return FrontViewAssessment(suitable, round(score, 4), openings, round(aspect, 3), round(background, 3),
+                               round(symmetry, 3))

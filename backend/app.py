@@ -8,8 +8,12 @@ POST /api/jobs/from-candidate   {"candidate_id"} -> 202 job
 GET  /api/jobs/{id}             job status; includes model_url once succeeded
 GET  /api/images/{id}           a stored source or candidate photo
 GET  /api/models/{id}           a generated model (.glb), for the browser renderer only
+
+Set MIRROR_LOG_LEVEL=INFO to log each generation's chosen strategy, pose,
+validation results and per-stage timings (they never reach the browser).
 """
 import logging
+import os
 import re
 import threading
 from contextlib import asynccontextmanager
@@ -21,9 +25,9 @@ from pydantic import BaseModel
 
 from backend.config import LOCAL_ORIGIN_PATTERN, Settings
 from backend.errors import Busy, FetchFailed, NoProductImages, NotFound, ServiceError
-from backend.images import assess_front_view, validate_image
+from backend.images import FRONTAL_SYMMETRY, assess_front_view, validate_image
 from backend.jobs import JobQueue
-from backend.product_page import check_robots, find_product_images
+from backend.product_page import SELECTED, ImageReference, check_robots, find_product_images
 from backend.safe_fetch import SafeFetcher
 from backend.storage import TempStore
 
@@ -154,7 +158,11 @@ def create_app(settings=None, fetcher=None):
         finally:
             state.page_lookups.release()
 
-        job = start_job(request, candidates[0]["id"]) if len(candidates) == 1 else None
+        # One photo, or a clear front view of the very product the page shows,
+        # goes straight to generation; otherwise the person picks.
+        best = candidates[0]
+        decisive = best["variant"] == SELECTED and best["symmetry"] >= FRONTAL_SYMMETRY
+        job = start_job(request, best["id"]) if len(candidates) == 1 or decisive else None
         return {
             "status": "processing" if job else "choose",
             "job": job_json(job) if job else None,
@@ -200,9 +208,12 @@ def _find_candidates(state, settings, url):
     check_robots(fetcher, url, settings.user_agent)
     page = fetcher.get(url, max_bytes=settings.max_page_bytes,
                        accept="text/html,application/xhtml+xml,image/png,image/jpeg,image/webp;q=0.9")
-    if page.status in (401, 403, 429):
+    if page.status in (401, 403):
         raise FetchFailed("The store blocked automatic access to this page. "
                           "Save the product photo and upload it instead.", code="access_restricted")
+    if page.status == 429:
+        raise FetchFailed("The store is limiting automatic requests right now. Try again later, "
+                          "or save the product photo and upload it instead.", code="rate_limited")
     if page.status == 404:
         raise FetchFailed("That page wasn't found. Check the link and try again.", code="page_not_found")
     if page.status != 200:
@@ -210,17 +221,18 @@ def _find_candidates(state, settings, url):
                           code="page_unavailable")
 
     if page.content_type.startswith("image/"):
-        references = [page.url]
+        references = [ImageReference(page.url, "link", 0, False, SELECTED)]
         preloaded = {page.url: page.body}
     elif page.content_type in HTML_TYPES or not page.content_type:
         html = page.body.decode(page.charset or "utf-8", "replace")
-        references = [ref.url for ref in find_product_images(html, page.url, settings.max_candidates + 4)]
+        references = find_product_images(html, page.url, settings.max_candidates + 4)
         preloaded = {}
     else:
         raise FetchFailed("That link isn't a product page or a photo.", code="not_a_page")
 
     candidates, rejected = [], 0
-    for image_url in references:
+    for reference in references:
+        image_url = reference.url
         if len(candidates) >= settings.max_candidates:
             break
         try:
@@ -242,7 +254,8 @@ def _find_candidates(state, settings, url):
         image_id = state.store.put_image(source)
         candidates.append({"id": image_id, "image_url": f"/api/images/{image_id}",
                            "width": source.width, "height": source.height,
-                           "score": assessment.score, "source_url": image_url})
+                           "score": assessment.score, "source_url": image_url,
+                           "variant": reference.variant, "symmetry": assessment.symmetry})
 
     if not candidates and rejected:
         raise NoProductImages("Mirror found photos on that page, but none shows the glasses from the front "
@@ -251,10 +264,20 @@ def _find_candidates(state, settings, url):
     if not candidates:
         raise NoProductImages("Mirror couldn't find a product photo on that page. "
                               "Save the photo and upload it instead.")
-    # Best first; page order breaks ties, so results are repeatable.
+    # The page's own product first, then the best front view; page order breaks
+    # ties, so results are repeatable.
     order = {candidate["id"]: index for index, candidate in enumerate(candidates)}
-    candidates.sort(key=lambda candidate: (-candidate["score"], order[candidate["id"]]))
+    candidates.sort(key=lambda candidate: (candidate["variant"], -candidate["score"], order[candidate["id"]]))
     return candidates
 
 
+def _configure_logging():
+    level = os.environ.get("MIRROR_LOG_LEVEL", "").strip().upper()
+    if level:
+        logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+        for name in ("backend", "image_to_3d"):
+            logging.getLogger(name).setLevel(level)
+
+
+_configure_logging()
 app = create_app()

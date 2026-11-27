@@ -61,6 +61,62 @@ class FindProductImagesTests(unittest.TestCase):
         self.assertEqual(urls(""), [])
 
 
+VARIANT_PAGE = "https://shop.test/p/rectangle-frames/1086/108621"
+VARIANTS = """
+<html><head>
+  <link rel="canonical" href="https://shop.test/p/rectangle-frames/1086/108621">
+  <meta property="og:image" content="https://cdn.shop.test/10/86/108621-front-view.jpg?resize=800px">
+  <script type="application/ld+json">
+  {"@context": "https://schema.org", "@type": "ProductGroup", "productGroupID": "1086", "hasVariant": [
+    {"@type": "Product", "sku": "108615", "color": "Brown", "image": "https://cdn.shop.test/10/86/108615-angle-view.jpg",
+     "offers": {"@type": "Offer", "url": "https://shop.test/p/rectangle-frames/1086/108615"}},
+    {"@type": "Product", "sku": "108617", "color": "Purple", "image": "https://cdn.shop.test/10/86/108617-angle-view.jpg",
+     "offers": {"@type": "Offer", "url": "https://shop.test/p/rectangle-frames/1086/108617"}},
+    {"@type": "Product", "sku": "108621", "color": "Black", "image": "https://cdn.shop.test/10/86/108621-angle-view.jpg",
+     "offers": {"@type": "Offer", "url": "https://shop.test/p/rectangle-frames/1086/108621"}}]}
+  </script>
+</head><body>
+  <img src="https://cdn.shop.test/marketing/black-friday-tile.png" alt="Sale">
+  <img src="https://cdn.shop.test/10/86/108621-front-view.jpg" alt="Front">
+  <img src="https://cdn.shop.test/10/86/108621-side-view.jpg" alt="Side">
+</body></html>"""
+
+
+class VariantTests(unittest.TestCase):
+    """A page for one colour lists every colour's photos in its JSON-LD."""
+
+    def refs(self, html=VARIANTS, page=VARIANT_PAGE):
+        return find_product_images(html, page, 10)
+
+    def test_the_pages_own_variant_comes_first_and_other_colours_last(self):
+        refs = self.refs()
+        names = [ref.url.rsplit("/", 1)[-1] for ref in refs]
+        self.assertEqual(names[0], "108621-front-view.jpg")
+        self.assertEqual(set(names[1:3]), {"108621-angle-view.jpg", "108621-side-view.jpg"})
+        self.assertEqual(set(names[-2:]), {"108615-angle-view.jpg", "108617-angle-view.jpg"})
+        self.assertEqual([ref.variant for ref in refs][:3], [0, 0, 0])
+
+    def test_a_resized_copy_and_the_original_are_one_candidate(self):
+        fronts = [ref for ref in self.refs() if "108621-front-view" in ref.url]
+        self.assertEqual(len(fronts), 1)
+        self.assertEqual(fronts[0].url, "https://cdn.shop.test/10/86/108621-front-view.jpg")
+
+    def test_a_variant_query_parameter_selects_the_variant(self):
+        html = """<script type="application/ld+json">{"@type": "ProductGroup", "hasVariant": [
+          {"@type": "Product", "sku": "A-1", "image": "/img/black.jpg", "offers": {"url": "/products/aria?variant=111"}},
+          {"@type": "Product", "sku": "A-2", "image": "/img/tortoise.jpg", "offers": {"url": "/products/aria?variant=222"}}
+        ]}</script>"""
+        refs = self.refs(html, "https://shop.test/products/aria?variant=222")
+        self.assertEqual([ref.url.rsplit("/", 1)[-1] for ref in refs], ["tortoise.jpg", "black.jpg"])
+
+    def test_without_evidence_for_one_variant_none_is_preferred(self):
+        html = "\n".join(line for line in VARIANTS.splitlines()
+                          if "canonical" not in line and "og:image" not in line)
+        refs = self.refs(html, "https://shop.test/p/rectangle-frames")
+        self.assertTrue(refs)
+        self.assertTrue(all(ref.variant == 1 for ref in refs))
+
+
 class RobotsTests(unittest.TestCase):
     def setUp(self):
         self.web = FakeWeb()

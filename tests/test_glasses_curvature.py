@@ -232,6 +232,16 @@ class OpeningIntrusionTests(unittest.TestCase):
                 remove_opening_intrusions(mask, bad)
 
 
+class NearDuplicatePointTests(unittest.TestCase):
+    def test_outline_with_near_duplicate_points_still_extrudes_to_a_volume(self):
+        from shapely.geometry import Polygon
+        from image_to_3d.curvature import build_curved_frame
+        outer = [(0, 0), (4, 0), (4, 2), (2.0, 2.0), (2.0 - 1e-9, 2.0), (0, 2)]
+        hole = [(0.5, 0.5), (1.5, 0.5), (1.5, 1.5), (0.5, 1.5)]
+        mesh = build_curved_frame([Polygon(outer, [hole])], 0.4, 0.3)
+        self.assertTrue(mesh.is_volume)
+
+
 class AdaptiveWhiteThresholdTests(unittest.TestCase):
     def shadowed_image(self):
         image = white_image()

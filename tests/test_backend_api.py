@@ -12,7 +12,7 @@ from backend.config import Settings
 from glb_model import load_glasses_model
 from image_to_3d.assembly import FRONT_FRAME, LEFT_TEMPLE, RIGHT_TEMPLE
 from image_to_3d.errors import MeshBuildError
-from tests.backend_fakes import (FakeWeb, blank_png_bytes, mirrored_photo_bytes, photo_bytes,
+from tests.backend_fakes import (FakeWeb, angled_photo_bytes, blank_png_bytes, mirrored_photo_bytes, photo_bytes,
                                  side_view_bytes)
 
 ORIGIN = "http://localhost:3000"
@@ -105,6 +105,38 @@ class UploadTests(ApiTestCase):
         with TestClient(create_app(small, fetcher=self.fetcher)) as client:
             response = client.post("/api/jobs/from-image", files={"image": ("big.jpg", photo_bytes(), "image/jpeg")})
         self.assertEqual(response.status_code, 413)
+
+    def fixture_bytes(self, name):
+        from tests.regression_images import FIXTURES
+        fixture = next(fixture for fixture in FIXTURES if fixture.name == name)
+        return fixture.encoded(), f"{name}{fixture.suffix}", (
+            "image/jpeg" if fixture.suffix == ".jpg" else "image/png")
+
+    def test_angled_photo_on_a_grey_gradient_produces_a_symmetric_model(self):
+        job = self.wait_for(self.upload(*self.fixture_bytes("real_yaw_gradient")).json())
+        self.assertEqual(job["status"], "succeeded", job)
+        model = self.client.get(job["model_url"])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "angled.glb"
+            path.write_bytes(model.content)
+            loaded = load_glasses_model(path)
+        parts = {part.name: part for part in loaded.parts}
+        front = parts[FRONT_FRAME].vertices
+        self.assertAlmostEqual(front[:, 0].max() - front[:, 0].min(), 14.0, delta=0.2)
+        self.assertIsNotNone(parts[FRONT_FRAME].texture)
+        (left_x, left_y), (right_x, right_y) = job["fit"]["lens_centers_cm"]
+        self.assertAlmostEqual(left_x, -right_x, delta=0.3)  # rectified: lenses mirror each other
+        self.assertAlmostEqual(left_y, right_y, delta=0.3)
+
+    def test_non_glasses_photos_fail_with_specific_reasons(self):
+        for name, code in (("single_ring", "lens_openings_unresolved"),
+                           ("unrelated_scene", "background_not_separable"),
+                           ("unrelated_shapes", "no_glasses_found")):
+            with self.subTest(fixture=name):
+                job = self.wait_for(self.upload(*self.fixture_bytes(name)).json())
+                self.assertEqual((job["status"], job["error"]["code"]), ("failed", code))
+                self.assertIsNone(job["model_url"])
+                self.assertNotIn("/", job["error"]["message"])  # no paths or internals
 
     def test_photos_without_glasses_fail_with_a_clear_reason(self):
         job = self.wait_for(self.upload(blank_png_bytes(), "blank.png", "image/png").json())
@@ -252,6 +284,30 @@ class ProductUrlTests(ApiTestCase):
         response = self.lookup()
         self.assertEqual(self.error_code(response), "access_restricted")
         self.assertNotIn("/frames/aria", [path for *_, path, _ in self.web.requests])
+
+    def test_a_clear_front_view_of_the_pages_own_variant_starts_at_once(self):
+        page = "https://shop.test/p/aria/1086/108621"
+        self.web.add(page, """<link rel="canonical" href="https://shop.test/p/aria/1086/108621">
+          <script type="application/ld+json">{"@type": "ProductGroup", "hasVariant": [
+            {"@type": "Product", "sku": "108615", "image": "https://cdn.shop.test/108615-angle.jpg",
+             "offers": {"url": "https://shop.test/p/aria/1086/108615"}},
+            {"@type": "Product", "sku": "108621", "image": "https://cdn.shop.test/108621-angle.jpg",
+             "offers": {"url": "https://shop.test/p/aria/1086/108621"}}]}</script>
+          <img src="https://cdn.shop.test/108621-front.jpg">""")
+        self.web.add("https://cdn.shop.test/108615-angle.jpg", angled_photo_bytes(), content_type="image/jpeg")
+        self.web.add("https://cdn.shop.test/108621-angle.jpg", angled_photo_bytes(), content_type="image/jpeg")
+        self.web.add("https://cdn.shop.test/108621-front.jpg", photo_bytes(), content_type="image/jpeg")
+        body = self.lookup(page).json()
+        self.assertEqual(body["status"], "processing")
+        self.assertEqual(body["candidates"][0]["source_url"], "https://cdn.shop.test/108621-front.jpg")
+        self.assertEqual(body["candidates"][-1]["source_url"], "https://cdn.shop.test/108615-angle.jpg")
+        self.assertEqual(self.wait_for(body["job"])["status"], "succeeded")
+
+    def test_rate_limited_pages_say_so(self):
+        self.web.add(PAGE, status=429)
+        response = self.lookup()
+        self.assertEqual(self.error_code(response), "rate_limited")
+        self.assertIn("upload", response.json()["detail"]["message"].lower())
 
     def test_blocked_and_missing_pages(self):
         self.web.add(PAGE, status=403)

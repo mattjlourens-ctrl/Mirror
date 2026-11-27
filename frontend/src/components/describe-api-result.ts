@@ -17,7 +17,7 @@ export function errorMessage(error: unknown): string {
 export function suggestsUpload(error: unknown): boolean {
   return (
     error instanceof ApiError &&
-    ["no_product_images", "no_front_view", "access_restricted", "page_not_found", "page_unavailable", "not_a_page", "unreachable", "timeout"].includes(
+    ["no_product_images", "no_front_view", "access_restricted", "rate_limited", "page_not_found", "page_unavailable", "not_a_page", "unreachable", "timeout"].includes(
       error.code ?? "",
     )
   );

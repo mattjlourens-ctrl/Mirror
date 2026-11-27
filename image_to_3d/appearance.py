@@ -159,18 +159,22 @@ def extract_appearance(image, mask, polygons, frame_width, settings=MaterialSett
     mapping = ImageMapping(image_scale, image_offset, cm_per_working, working_center)
 
     ys, xs = np.nonzero(frame)
-    height, width = mask.shape
-    left = max(0, xs.min() - TEXTURE_MARGIN_PX)
-    top = max(0, ys.min() - TEXTURE_MARGIN_PX)
-    right = min(width, xs.max() + 1 + TEXTURE_MARGIN_PX)
-    bottom = min(height, ys.max() + 1 + TEXTURE_MARGIN_PX)
-
-    crop_frame = frame[top:bottom, left:right]
+    margin = TEXTURE_MARGIN_PX
+    left, top = xs.min() - margin, ys.min() - margin
+    right, bottom = xs.max() + 1 + margin, ys.max() + 1 + margin
+    # A frame cropped by the photo's edge still gets its margin: outline vertices
+    # lie on the outer edge of edge pixels, and without texels beyond them the
+    # (wrapping) texture sampler would blend in the opposite side of the texture.
+    # Texels outside the photo are untrusted, so they take the nearest frame colour.
+    padded = cv2.copyMakeBorder(np.ascontiguousarray(image[..., :3]), margin, margin, margin, margin,
+                                cv2.BORDER_REPLICATE)
+    rows, cols = slice(top + margin, bottom + margin), slice(left + margin, right + margin)
+    crop_frame = np.pad(frame, margin)[rows, cols]
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
     trusted = cv2.erode(crop_frame.astype(np.uint8), kernel, iterations=UNTRUSTED_EDGE_PX) > 0
     if not trusted.any():  # a frame thinner than the untrusted band
         trusted = crop_frame
-    rgb = cv2.cvtColor(np.ascontiguousarray(image[top:bottom, left:right, :3]), cv2.COLOR_BGR2RGB)
+    rgb = cv2.cvtColor(np.ascontiguousarray(padded[rows, cols]), cv2.COLOR_BGR2RGB)
     photo = _nearest_trusted(rgb, trusted)
     edges = _flatten_highlights(photo, trusted)
 
@@ -224,3 +228,109 @@ def textured_frame_mesh(front_mesh, appearance):
         baseColorTexture=Image.fromarray(appearance.texture), **appearance.materials()["front"])
     mesh.visual = trimesh.visual.TextureVisuals(uv=vertex_uvs, material=material)
     return mesh
+
+
+# ---- Tinted lenses ---------------------------------------------------------------
+
+MAX_TINT_TRANSMISSION = 0.6   # luminance through the lens vs. beside it; clear lenses are ~1
+LENS_SAMPLE_INSET_PX = 4      # stay clear of the rim when sampling a lens
+BACKDROP_RING_PX = (6, 24)    # the backdrop is sampled in this band outside the silhouette
+MIN_LENS_OPACITY, MAX_LENS_OPACITY = 0.3, 0.96
+LUMINANCE = np.array((0.2126, 0.7152, 0.0722))
+
+
+def srgb_to_linear(values):
+    """sRGB components in 0..1 to linear light (glTF colour factors are linear)."""
+    values = np.asarray(values, dtype=np.float64)
+    return np.where(values <= 0.04045, values / 12.92, ((values + 0.055) / 1.055) ** 2.4)
+
+
+@dataclass(frozen=True)
+class LensTint:
+    """A tinted lens as an absorber, measured against the photo's own backdrop.
+
+    In a product photo a dark lens looks dark because it lets through only part
+    of the backdrop's light: photographed = backdrop x transmission. That is
+    what is stored, not a surface colour, so a renderer can darken whatever is
+    behind the lens (a face) the same way instead of painting a lit grey layer.
+    """
+    color: tuple          # sRGB 0..255, median of the lens pixels in the photo
+    transmission: tuple   # linear RGB 0..1, photographed lens / backdrop
+    lightness: float      # Lab L of the photographed colour, 0..100
+
+    @property
+    def opacity(self):
+        """Alpha for 'over' compositing: the share of light the lens blocks (all channels)."""
+        return float(np.clip(1.0 - min(self.transmission), MIN_LENS_OPACITY, MAX_LENS_OPACITY))
+
+    @property
+    def cast(self):
+        """Linear RGB a lens adds on top of the uniformly darkened background.
+
+        Over a white background, cast * opacity + (1 - opacity) reproduces the
+        transmission, so a brown lens stays brown; a neutral lens has none.
+        """
+        floor = 1.0 - self.opacity
+        return tuple(round(float(max(0.0, t - floor) / self.opacity), 4) for t in self.transmission)
+
+
+def _backdrop_color(image, mask):
+    """Median linear RGB of the backdrop just outside the silhouette (white if unknown)."""
+    inner, outer = BACKDROP_RING_PX
+    near = cv2.dilate(mask, np.ones((2 * outer + 1,) * 2, np.uint8)) > 0
+    clear = cv2.dilate(mask, np.ones((2 * inner + 1,) * 2, np.uint8)) == 0
+    filled = np.zeros((mask.shape[0] + 2, mask.shape[1] + 2), np.uint8)
+    outside = (mask == 0).astype(np.uint8)
+    cv2.floodFill(outside, filled, (0, 0), 2)  # outside the frame, not inside a lens
+    ring = near & clear & (outside == 2)
+    if image.shape[2] == 4:
+        ring &= image[..., 3] >= 128
+    if ring.sum() < 100:
+        return np.ones(3)
+    rgb = cv2.cvtColor(np.ascontiguousarray(image[..., :3]), cv2.COLOR_BGR2RGB)
+    return srgb_to_linear(np.median(rgb[ring], axis=0) / 255.0)
+
+
+def estimate_lens_tint(image, mask, polygons):
+    """LensTint when both lens openings show a tinted lens in the photo, else None.
+
+    Measured on the photo the mask belongs to (rectified if the view was
+    angled). A clear lens shows the backdrop, so the light through it matches
+    the backdrop beside the frame; only a lens that clearly darkens it, in both
+    openings, counts. Comparing with the backdrop (not an absolute lightness)
+    keeps clear lenses on a grey backdrop clear and light tints on white tinted.
+    """
+    from shapely import affinity
+    from shapely.geometry import Polygon
+
+    scale, offset = working_to_image(mask)
+    openings = sorted((Polygon(ring) for polygon in polygons for ring in polygon.interiors),
+                      key=lambda opening: -opening.area)[:2]
+    if len(openings) < 2:
+        return None
+    rgb = cv2.cvtColor(np.ascontiguousarray(image[..., :3]), cv2.COLOR_BGR2RGB)
+    kernel = np.ones((2 * LENS_SAMPLE_INSET_PX + 1,) * 2, np.uint8)
+    samples = []
+    for opening in openings:
+        pixels = affinity.affine_transform(opening, [scale[0], 0, 0, scale[1], offset[0], offset[1]])
+        region = np.zeros(mask.shape, np.uint8)
+        cv2.fillPoly(region, [np.round(np.asarray(pixels.exterior.coords)).astype(np.int32)], 1)
+        region = cv2.erode(region, kernel) > 0
+        if image.shape[2] == 4:  # transparent pixels are backdrop, whatever RGB they store
+            if np.count_nonzero(image[..., 3][region] < 128) > 0.5 * region.sum():
+                return None
+            region &= image[..., 3] >= 128
+        if region.sum() < 50:
+            return None
+        samples.append(rgb[region])
+    backdrop = np.maximum(_backdrop_color(image, mask), 1e-3)
+    per_lens = [np.clip(srgb_to_linear(np.median(sample, axis=0) / 255.0) / backdrop, 0, 1)
+                for sample in samples]
+    if max(float(LUMINANCE @ t) for t in per_lens) > MAX_TINT_TRANSMISSION:
+        return None
+    median = np.median(np.vstack(samples), axis=0)
+    transmission = np.clip(srgb_to_linear(median / 255.0) / backdrop, 0, 1)
+    lightness = float(cv2.cvtColor(np.uint8([[np.round(median)]]), cv2.COLOR_RGB2LAB)[0, 0, 0]) * 100 / 255
+    return LensTint(color=tuple(int(round(v)) for v in median),
+                    transmission=tuple(round(float(t), 4) for t in transmission),
+                    lightness=round(lightness, 1))

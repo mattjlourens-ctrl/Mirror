@@ -1,5 +1,6 @@
 """A bounded queue that turns stored source photos into stored glasses models."""
 import logging
+from pathlib import Path
 import threading
 import time
 import uuid
@@ -11,23 +12,36 @@ from shapely.geometry import Polygon
 
 from glb_model import ModelLoadError, load_glasses_model
 from image_to_3d.assembly import GlassesParameters
-from image_to_3d.errors import ImageLoadError, MeshBuildError, SegmentationError
+from image_to_3d.errors import ImageToMeshError
 from image_to_3d.mesh import mask_to_polygons, scale_polygons_to_cm
 from image_to_3d.pipeline import convert_image_to_glasses
 
 log = logging.getLogger(__name__)
 
-FAILURES = {
-    SegmentationError: ("no_glasses_found",
-                        "Mirror couldn't separate the glasses from the background. "
-                        "Try a front-facing photo on a plain white background."),
-    ImageLoadError: ("unreadable_image", "The photo couldn't be read. Try another image."),
-    MeshBuildError: ("reconstruction_failed",
-                     "Mirror couldn't build a 3D model from this photo. "
-                     "Try a sharper, front-facing photo on a plain white background."),
-    ModelLoadError: ("reconstruction_failed",
-                     "The generated model didn't pass Mirror's checks. Try another photo."),
+# What the person sees for each ImageToMeshError code. Technical detail stays in the log.
+MESSAGES = {
+    "unreadable_image": "The photo couldn't be read. Try another image.",
+    "unsupported_image": "The glasses are too small in this photo. Try a larger, closer photo.",
+    "background_not_separable": "Mirror couldn't separate the glasses from the background. "
+                                "Try a photo on a plain, light background without heavy shadows.",
+    "no_glasses_found": "Mirror couldn't find a pair of glasses in this photo. "
+                        "Try a product photo showing the front of the frame.",
+    "lens_openings_unresolved": "Mirror found a frame but couldn't make out both lenses. "
+                                "Try a front or slightly angled photo with both lenses fully visible.",
+    "reconstruction_failed": "Mirror couldn't build a 3D model from this photo. "
+                             "Try a sharper, front-facing photo on a plain background.",
+    "model_validation_failed": "The generated model didn't pass Mirror's checks. Try another photo.",
+    "texture_failed": "Mirror couldn't transfer the photo's colours onto the model. Try another photo.",
 }
+GENERIC = ("reconstruction_failed", MESSAGES["reconstruction_failed"])
+
+
+def failure_for(error):
+    """(code, message) for an expected generation failure."""
+    if isinstance(error, ModelLoadError):
+        return "model_validation_failed", MESSAGES["model_validation_failed"]
+    code = getattr(error, "code", None)
+    return (code, MESSAGES[code]) if code in MESSAGES else GENERIC
 
 
 def reconstruct(source_path, output_path):
@@ -37,6 +51,10 @@ def reconstruct(source_path, output_path):
     Returns (part names, fit hints for the browser try-on).
     """
     result = convert_image_to_glasses(source_path, output_path)
+    if result.report is not None:
+        log.info("generated %s: strategy=%s pose=%s texture=%s stages=%s", Path(source_path).name,
+                 result.report.strategy, result.report.pose, result.report.texture_alignment,
+                 result.report.stage_seconds)
     parts = load_glasses_model(output_path).part_names
     # The same outline, in the model's centimetres (the front frame is built from it).
     polygons_cm = scale_polygons_to_cm(mask_to_polygons(result.mask), GlassesParameters().frame_width)
@@ -117,9 +135,12 @@ class JobQueue:
                 output = work / "glasses.glb"
                 parts, fit = self.reconstruct(source.path, output)
                 model_id = self.store.put_model(output)
-        except tuple(FAILURES) as error:
-            code, message = next(FAILURES[kind] for kind in FAILURES if isinstance(error, kind))
-            log.info("job %s failed: %s", job_id, error)
+        except (ImageToMeshError, ModelLoadError) as error:
+            code, message = failure_for(error)
+            report = getattr(error, "report", None)
+            log.info("job %s failed at %s (%s): %s; %s", job_id,
+                     getattr(error, "stage", "model_check"), code, error,
+                     report.as_dict() if report else {})
             self._update(job_id, status="failed", error_code=code, error_message=message)
         except Exception:
             log.exception("job %s crashed", job_id)

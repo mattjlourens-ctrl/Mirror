@@ -20,10 +20,11 @@ import trimesh
 
 from image_to_3d.appearance import textured_frame_mesh
 from image_to_3d.curvature import build_curved_frame
-from image_to_3d.errors import MeshBuildError
+from image_to_3d.errors import MeshValidationError
 from image_to_3d.hinges import (HingeParameters, build_fallback_bridge, build_hinge,
                                 build_nose_pad, estimate_hinge_anchor, estimate_nose_pad_anchor)
 from image_to_3d.mesh import CM_TO_M, scale_polygons_to_cm, write_glb
+from shapely.geometry import MultiPolygon, Polygon
 from image_to_3d.temples import TempleParameters, build_temple
 from image_to_3d.validation import validate_components
 
@@ -35,6 +36,10 @@ RIGHT_HINGE = "right_hinge"
 LEFT_NOSE_PAD = "left_nose_pad"
 RIGHT_NOSE_PAD = "right_nose_pad"
 BRIDGE = "bridge"
+LEFT_LENS = "left_lens"
+RIGHT_LENS = "right_lens"
+LENS_THICKNESS_CM = 0.12
+LENS_INSET_CM = 0.03          # gap between a lens and its rim, so they never touch
 
 MAX_CURVATURE_FRACTION = 0.25  # of the frame width: beyond this the edge slope passes 45 degrees
 MAX_FRAME_THICKNESS_CM = 2.0
@@ -86,6 +91,7 @@ class GlassesModel:
     nose_support: str        # what the nose rests on
     left_pivot: np.ndarray
     right_pivot: np.ndarray
+    lens_tint: object = None # LensTint when the photo shows tinted lenses (model has lens parts)
 
 
 def _contacts(components):
@@ -101,8 +107,36 @@ def _nose_support(components, has_bridge):
     return f"{bridge} and nose pads" if LEFT_NOSE_PAD in components else bridge
 
 
-def assemble_glasses(polygons, params=GlassesParameters()):
-    """Build every component from traced outline polygons; raises if the result is invalid."""
+def _lens_outlines(polygons_cm, count=2):
+    """The largest lens openings, inset from their rims, left to right."""
+    openings = sorted((Polygon(ring) for polygon in polygons_cm for ring in polygon.interiors),
+                      key=lambda opening: -opening.area)[:count]
+    insets = [opening.buffer(-LENS_INSET_CM, join_style="mitre") for opening in openings]
+    insets = [max(inset.geoms, key=lambda part: part.area) if isinstance(inset, MultiPolygon) else inset
+              for inset in insets if not inset.is_empty]
+    return sorted(insets, key=lambda inset: inset.centroid.x)
+
+
+def build_lenses(polygons_cm, params):
+    """{name: mesh} for two lens sheets following the frame's wrap, centred in its depth."""
+    outlines = _lens_outlines(polygons_cm)
+    if len(outlines) != 2:
+        return {}
+    thickness = min(LENS_THICKNESS_CM, params.frame_thickness / 2)
+    lenses = {}
+    for name, outline in zip((LEFT_LENS, RIGHT_LENS), outlines):
+        mesh = build_curved_frame([outline], thickness, params.frame_curvature, params.frame_width)
+        mesh.apply_translation((0, 0, -(params.frame_thickness - thickness) / 2))
+        lenses[name] = mesh
+    return lenses
+
+
+def assemble_glasses(polygons, params=GlassesParameters(), lens_tint=None):
+    """Build every component from traced outline polygons; raises if the result is invalid.
+
+    lens_tint -- a LensTint to add tinted lens sheets in the two largest
+                 openings (sunglasses); None leaves the openings empty
+    """
     params.validate()
     polygons_cm = scale_polygons_to_cm(polygons, params.frame_width)
     shape = (params.frame_width, params.frame_thickness, params.frame_curvature)
@@ -119,6 +153,8 @@ def assemble_glasses(polygons, params=GlassesParameters()):
     bridge = build_fallback_bridge(polygons_cm, params.frame_thickness, params.frame_curvature)
     if bridge is not None:
         components[BRIDGE] = bridge
+    if lens_tint is not None:
+        components.update(build_lenses(polygons_cm, params))
     if params.nose_pads:
         for name, side in ((LEFT_NOSE_PAD, -1), (RIGHT_NOSE_PAD, 1)):
             components[name] = build_nose_pad(estimate_nose_pad_anchor(polygons_cm, side), side,
@@ -129,16 +165,34 @@ def assemble_glasses(polygons, params=GlassesParameters()):
         check_self=[name for name in (FRONT_FRAME, LEFT_TEMPLE, RIGHT_TEMPLE, BRIDGE)
                     if name in components])
     if not report.ok:
-        raise MeshBuildError("The assembled model is invalid: " + "; ".join(report.problems))
+        raise MeshValidationError("The assembled model is invalid: " + "; ".join(report.problems))
     return GlassesModel(components=components, report=report,
                         openings=sum(len(polygon.interiors) for polygon in polygons_cm),
                         nose_support=_nose_support(components, bridge is not None),
-                        left_pivot=hinges[-1].pivot, right_pivot=hinges[1].pivot)
+                        left_pivot=hinges[-1].pivot, right_pivot=hinges[1].pivot,
+                        lens_tint=lens_tint if LEFT_LENS in components else None)
 
 
-def _export_mesh(name, mesh, appearance):
+def _lens_material(name, tint):
+    """A tinted lens: black, smooth and see-through, its colour carried as an unlit cast.
+
+    Lens colour in a photo is transmitted light, not a lit surface. Rendered as
+    a lit grey layer it turns pale under studio or AR lighting. So the base
+    colour is black (no diffuse light), the opacity is the share of light the
+    lens blocks, and the emissive cast restores any hue (none for grey lenses).
+    Only the surface reflection (a smooth dielectric) still responds to light.
+    """
+    return trimesh.visual.material.PBRMaterial(
+        name=name, baseColorFactor=(0, 0, 0, round(255 * tint.opacity)), emissiveFactor=tint.cast,
+        metallicFactor=0.0, roughnessFactor=0.08, alphaMode="BLEND", doubleSided=False)
+
+
+def _export_mesh(name, mesh, appearance, lens_tint=None):
     """A copy in metres, carrying its material, and the texture for the front frame."""
-    if appearance is not None and name == FRONT_FRAME:
+    if name in (LEFT_LENS, RIGHT_LENS):
+        metres = mesh.copy()
+        metres.visual = trimesh.visual.TextureVisuals(material=_lens_material(name, lens_tint))
+    elif appearance is not None and name == FRONT_FRAME:
         metres = textured_frame_mesh(mesh, appearance)
         metres.visual.material.name = name
     else:
@@ -159,5 +213,6 @@ def export_model_glb(model, path, appearance=None):
     """
     scene = trimesh.Scene()
     for name, mesh in model.components.items():
-        scene.add_geometry(_export_mesh(name, mesh, appearance), node_name=name, geom_name=name)
+        scene.add_geometry(_export_mesh(name, mesh, appearance, model.lens_tint), node_name=name,
+                           geom_name=name)
     return write_glb(scene, Path(path))
