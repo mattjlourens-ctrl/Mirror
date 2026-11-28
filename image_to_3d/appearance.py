@@ -54,7 +54,8 @@ METAL_TEXTURE_ROUGHNESS = 0.55
 METAL_SPREAD_STEPS = 3      # rounds of growing metal into neighbouring thin, neutral pieces
 METAL_SPREAD_MIN_LIGHTNESS = 35
 METAL_MIN_FRAME_SHARE = 0.02
-PAD_COLOR = (225, 225, 215)
+PAD_COLOR = (230, 230, 222)  # clear silicone, slightly milky
+PAD_ALPHA = 110
 
 
 @dataclass(frozen=True)
@@ -144,8 +145,8 @@ class FrameAppearance:
             "frame": frame,
             "temple": dict(frame, baseColorFactor=(*linear_factor(self.temple_color), 255)),
             "hinge": hinge,
-            "pad": dict(baseColorFactor=(*linear_factor(PAD_COLOR), 255), metallicFactor=0.0,
-                        roughnessFactor=settings.pad_roughness),
+            "pad": dict(baseColorFactor=(*linear_factor(PAD_COLOR), PAD_ALPHA), metallicFactor=0.0,
+                        roughnessFactor=settings.pad_roughness, alphaMode="BLEND"),
         }
 
 
@@ -251,12 +252,17 @@ def _median_color(rgb, where):
     return tuple(int(round(value)) for value in np.median(rgb[where], axis=0))
 
 
-def extract_appearance(image, mask, polygons, frame_width, settings=MaterialSettings()):
+def extract_appearance(image, mask, polygons, frame_width, settings=MaterialSettings(),
+                       metal_in_front=True, untrusted=None):
     """Texture, colours and UV mapping for a model built from `polygons`.
 
     image    -- the photo as loaded (BGR or BGRA, uint8)
     mask     -- the mask the polygons were traced from
     polygons -- mask_to_polygons(mask)
+    metal_in_front -- False when the metal parts are separate wire components
+                      (wire_parts.py): the front is then acetate only, with no metal map
+    untrusted -- optional image-sized bool: photo pixels the texture must not use
+                 (wire beside acetate); their texels take the nearest trusted colour
     """
     settings.validate()
     if image.ndim != 3 or image.shape[2] not in (3, 4):
@@ -285,12 +291,17 @@ def extract_appearance(image, mask, polygons, frame_width, settings=MaterialSett
     crop_frame = np.pad(frame, margin)[rows, cols]
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
     trusted = cv2.erode(crop_frame.astype(np.uint8), kernel, iterations=UNTRUSTED_EDGE_PX) > 0
+    if untrusted is not None:
+        excluded = trusted & np.pad(untrusted, margin)[rows, cols]
+        if excluded.sum() < trusted.sum():
+            trusted &= ~excluded
     if not trusted.any():  # a frame thinner than the untrusted band
         trusted = crop_frame
     rgb = cv2.cvtColor(np.ascontiguousarray(padded[rows, cols]), cv2.COLOR_BGR2RGB)
     photo = _nearest_trusted(rgb, trusted)
     edges = _flatten_highlights(photo, trusted)
-    metal = _metal_regions(rgb, crop_frame, xs.max() + 1 - xs.min())
+    metal = _metal_regions(rgb, crop_frame, xs.max() + 1 - xs.min()) if metal_in_front \
+        else np.zeros(crop_frame.shape, np.float32)
     if metal.any():
         metal = _nearest_trusted(metal, crop_frame)  # filtering near the outline stays on the part
         photo, edges = _plain_metal(rgb, photo, edges, metal)

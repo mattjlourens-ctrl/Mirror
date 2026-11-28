@@ -25,6 +25,7 @@ from image_to_3d.curvature import build_curved_frame, local_depth
 from image_to_3d.mesh import mask_to_polygons
 from image_to_3d.pipeline import convert_image_to_glasses
 from image_to_3d.segmentation import BackgroundEvidence, trim_faint_edges
+from image_to_3d.wire_parts import LEFT_RIM, RIGHT_RIM, WIRE_BRIDGE
 from tests.regression_images import FIXTURES
 from tools.ar_alignment import LENS_X_CM, MARKERS, calibration_glb, marker_centroids, measure
 from tools.visual_fidelity import geometry_fidelity, outline_smoothness, projected_silhouette
@@ -49,10 +50,13 @@ def browline(shadow=True, wire=(200, 200, 205)):
     return image
 
 
-def _convert(image, directory, name="x"):
+def _convert(image, directory, name="x", params=GlassesParameters()):
     path = Path(directory) / f"{name}.png"
     cv2.imwrite(str(path), image)
-    return convert_image_to_glasses(path, Path(directory) / f"{name}.glb")
+    return convert_image_to_glasses(path, Path(directory) / f"{name}.glb", params)
+
+
+TRACED_METAL = GlassesParameters(wire_parts=False)  # metal kept in the textured front
 
 
 def _gltf(path):
@@ -129,10 +133,13 @@ class DepthTests(unittest.TestCase):
 
 
 class MaterialTests(unittest.TestCase):
+    """Metal in the photo-textured front, as built when wire_parts is off (and for metal
+    that isn't a rim, bridge or pad). The default rebuilds it as wire: see test_render_quality."""
+
     @classmethod
     def setUpClass(cls):
         cls.directory = tempfile.TemporaryDirectory()
-        cls.result = _convert(browline(), cls.directory.name)
+        cls.result = _convert(browline(), cls.directory.name, params=TRACED_METAL)
         cls.gltf = _gltf(Path(cls.directory.name) / "x.glb")
         cls.materials = {m["name"]: m for m in cls.gltf["materials"]}
 
@@ -162,6 +169,7 @@ class MaterialTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             result = _convert(browline(shadow=False, wire=(40, 40, 42)), directory)
         self.assertTrue(result.appearance.metal is None or result.appearance.metal.max() < 0.5)
+        self.assertIsNone(result.model.wire)  # dark rims are acetate, not rebuilt as wire
 
     def test_front_material_has_a_metal_map_and_a_reduced_second_reflection(self):
         front = self.materials[FRONT_FRAME]
@@ -244,9 +252,11 @@ class RealBrowlineFidelityTests(unittest.TestCase):
             self.assertGreater(iou, 0.95, self.metrics)
 
     def test_lower_rims_are_metal_and_the_brow_is_not(self):
-        appearance = self.result.appearance
-        self.assertIsNotNone(appearance.metal)
-        self.assertGreater((appearance.metal > 0.5).mean(), 0.1)
+        # Rebuilt as wire: rims and bridge are metal parts, the front is plain acetate.
+        components = self.result.model.components
+        for name in (LEFT_RIM, RIGHT_RIM, WIRE_BRIDGE):
+            self.assertIn(name, components)
+        self.assertIsNone(self.result.appearance.metal)
         rough, sharp = outline_smoothness(self.result.mask)
         self.assertLess(sharp, 0.08)  # was 0.17
 
@@ -269,7 +279,7 @@ class ProjectionMeasurementTests(unittest.TestCase):
     def test_projected_front_covers_the_mask_without_an_edge_pixel_bias(self):
         # fillPoly alone painted every outline pixel: +8% area, +0.3 mm on 1 mm rims.
         with tempfile.TemporaryDirectory() as directory:
-            result = _convert(browline(), directory)
+            result = _convert(browline(), directory, params=TRACED_METAL)
         projected, traced = projected_silhouette(result), result.mask > 0
         self.assertLess(abs(int(projected.sum()) - int(traced.sum())) / traced.sum(), 0.03)
 

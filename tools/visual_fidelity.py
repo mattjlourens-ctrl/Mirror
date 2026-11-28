@@ -181,17 +181,27 @@ def projected_silhouette(result):
     the geometric part of the registered comparison.
     """
     from image_to_3d.assembly import FRONT_FRAME
-    mesh = result.model.components[FRONT_FRAME]
-    facing = mesh.face_normals[:, 2] > 0.5
-    corners = mesh.vertices[mesh.faces[facing]][..., :2].reshape(-1, 2)
-    pixels = result.appearance.mapping.cm_to_image(corners).reshape(-1, 3, 2)
+    from image_to_3d.wire_parts import LEFT_RIM, RIGHT_RIM, WIRE_BRIDGE
+    # The front's flat face, and the front half of each wire tube (a tube's outline
+    # is where its normal turns sideways). Each part is drawn on its own and the
+    # parts combined: one fillPoly call fills by the even-odd rule, so where parts
+    # overlap (a rim's end in the brow) they would cancel.
+    parts = [(result.model.components[FRONT_FRAME], 0.5)]
+    parts += [(result.model.components[name], 0.0) for name in (LEFT_RIM, RIGHT_RIM, WIRE_BRIDGE)
+              if name in result.model.components]
     # fillPoly also paints every pixel its outline touches, which adds about a pixel
     # to each thin rim. Rasterise 8x finer and keep pixels more than half covered.
     supersample, shift = 8, 4
     height, width = result.mask.shape
     fine = np.zeros((height * supersample, width * supersample), np.uint8)
-    cv2.fillPoly(fine, list(np.round(((pixels + 0.5) * supersample - 0.5) * (1 << shift)).astype(np.int32)), 255,
-                 lineType=cv2.LINE_8, shift=shift)
+    for mesh, facing_z in parts:
+        facing = mesh.face_normals[:, 2] > facing_z
+        corners = mesh.vertices[mesh.faces[facing]][..., :2].reshape(-1, 2)
+        pixels = result.appearance.mapping.cm_to_image(corners).reshape(-1, 3, 2)
+        layer = np.zeros_like(fine)
+        cv2.fillPoly(layer, list(np.round(((pixels + 0.5) * supersample - 0.5) * (1 << shift)).astype(np.int32)),
+                     255, lineType=cv2.LINE_8, shift=shift)
+        fine |= layer
     return cv2.resize(fine, (width, height), interpolation=cv2.INTER_AREA) > 127
 
 
@@ -270,6 +280,74 @@ def lens_edge_support(photo_rgb, openings):
     return support
 
 
+def lower_rim_profile(frame, lens):
+    """(widths px, gaps) of the frame just below a lens, column by column over its middle 60 %.
+
+    Width is the run of frame pixels met first going down from the lens's lower edge;
+    a column where the lens's edge has no frame directly below it is a gap (a break
+    in the rim). Uniform wire gives nearly equal widths and no gaps.
+    """
+    ys, xs = np.nonzero(lens)
+    widths, gaps = [], 0
+    for x in range(int(np.percentile(xs, 20)), int(np.percentile(xs, 80)) + 1):
+        rows = ys[xs == x]
+        if not len(rows):
+            continue
+        column = frame[rows.max() + 1:, x]
+        if not len(column) or not column[:3].any():
+            gaps += 1
+            continue
+        start = int(np.argmax(column))
+        end = np.argmin(column[start:]) if not column[start:].all() else len(column) - start
+        widths.append(int(end))
+    return np.array(widths), gaps
+
+
+def rim_consistency(core, rendered, photo_lenses, render_lenses):
+    """Per lens: lower-rim width spread (coefficient of variation) and breaks, photo vs render.
+
+    Each image is measured below its own lens opening, so a pixel of registration
+    offset between them doesn't count as a break.
+    """
+    out = {}
+    for index, side in enumerate(("left", "right")):
+        entry = {}
+        for name, frame, lenses in (("photo", core, photo_lenses), ("render", rendered, render_lenses)):
+            if len(lenses) != 2:
+                continue
+            widths, gaps = lower_rim_profile(frame, lenses[index])
+            if len(widths) >= 10:
+                entry[f"{name}_width_cv"] = round(float(widths.std() / max(widths.mean(), 1e-9)), 3)
+                entry[f"{name}_breaks"] = int(gaps)
+        out[side] = entry
+    return out
+
+
+def metal_speckle(rendered_rgba):
+    """Mean |L* - local mean L*| along the centre lines of the render's silver parts.
+
+    Noise from photo pixels varies along a rim; the shading across a round wire
+    (highlight to edge) is how metal looks and isn't counted. Measured on the
+    skeleton of the light, neutral, opaque pixels, against the mean of skeleton
+    pixels within 3 px. None when the render shows too little metal.
+    """
+    from cv2 import ximgproc
+    lab = cv2.cvtColor(rendered_rgba[..., :3], cv2.COLOR_RGB2LAB)
+    lightness = lab[..., 0].astype(np.float32) * 100 / 255
+    chroma = np.hypot(lab[..., 1].astype(np.float32) - 128, lab[..., 2].astype(np.float32) - 128)
+    silver = (rendered_rgba[..., 3] > 200) & (chroma < 12) & (lightness > 35)
+    if silver.sum() < 50:
+        return None
+    line = ximgproc.thinning(silver.astype(np.uint8) * 255) > 0
+    if line.sum() < 30:
+        return None
+    window = np.ones((7, 7), np.float32)
+    total = cv2.filter2D(np.where(line, lightness, 0).astype(np.float32), -1, window, borderType=cv2.BORDER_CONSTANT)
+    count = cv2.filter2D(line.astype(np.float32), -1, window, borderType=cv2.BORDER_CONSTANT)
+    local = total / np.maximum(count, 1)
+    return round(float(np.abs(lightness - local)[line].mean()), 2)
+
+
 def compare(photo_rgb, mask, core, rendered_rgba, cm_per_px):
     rendered = rendered_rgba[..., 3] > 127
     opaque = cv2.erode((rendered_rgba[..., 3] > 250).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
@@ -297,6 +375,7 @@ def compare(photo_rgb, mask, core, rendered_rgba, cm_per_px):
                     thickness[f"{side}_{part}_mm"] = {"photo": round(10 * photo_w * cm_per_px, 2),
                                                       "render": round(10 * render_w * cm_per_px, 2)}
         metrics["thickness"] = thickness
+        metrics["lower_rims"] = rim_consistency(core, rendered, photo_lenses, render_lenses)
 
     photo_lab, render_lab = _lab(photo_rgb), _lab(rendered_rgba[..., :3])
     chroma = np.hypot(photo_lab[..., 1], photo_lab[..., 2])
@@ -314,6 +393,7 @@ def compare(photo_rgb, mask, core, rendered_rgba, cm_per_px):
                         # (noise from photo pixels raises it; a plain material lowers it).
                         "render_L_iqr": round(float(np.subtract(*np.percentile(render_lab[..., 0][region], (75, 25)))), 1)}
     metrics["colour"] = colour
+    metrics["metal_speckle"] = metal_speckle(rendered_rgba)
     metrics["symmetry"] = {"render": round(analyze_silhouette(rendered.astype(np.uint8) * 255).symmetry, 3),
                            "traced": round(analyze_silhouette(mask).symmetry, 3)}
     return metrics
@@ -380,6 +460,7 @@ def main(argv=None):
     rendered = _rgba(f"{prefix}-registered.png")
     core = frame_evidence(image, result.mask)
     metrics.update(compare(photo_rgb, result.mask, core, rendered, cm_per_px))
+    metrics["metal_speckle_views"] = {name: metal_speckle(_rgba(f"{prefix}-{name}.png")) for name in MODEL_VIEWS}
     (args.out / "metrics.json").write_text(json.dumps(metrics, indent=2))
 
     white = _over(rendered, (255, 255, 255))

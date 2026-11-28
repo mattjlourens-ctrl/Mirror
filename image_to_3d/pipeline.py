@@ -10,9 +10,11 @@ import trimesh
 from image_to_3d.appearance import (FrameAppearance, MaterialSettings, estimate_lens_tint,
                                    extract_appearance)
 from image_to_3d.assembly import GlassesModel, GlassesParameters, assemble_glasses, export_model_glb
-from image_to_3d.errors import ImageToMeshError, MeshBuildError, TextureGenerationError
+from image_to_3d.errors import (ImageToMeshError, MeshBuildError, MeshValidationError,
+                                TextureGenerationError)
 from image_to_3d.mesh import FrameDimensions, export_glb, mask_to_polygons, polygons_to_mesh
 from image_to_3d.recovery import GenerationReport, build_with_fallback, select_silhouettes
+from image_to_3d.wire_parts import build_wire_parts
 from image_to_3d.segmentation import (SegmentationConfig, load_image, remove_opening_intrusions,
                                       segment_glasses)
 
@@ -82,6 +84,15 @@ def convert_image_to_glasses(source, output, params=GlassesParameters(),
             try:
                 polygons = candidate.analysis.polygons  # traced once, during the checks
                 tint = estimate_lens_tint(candidate.image, candidate.mask, polygons)
+                wire = build_wire_parts(candidate.image, candidate.mask, polygons, params) \
+                    if params.wire_parts else None
+                if wire is not None:
+                    try:
+                        model = assemble_glasses(polygons, params, lens_tint=tint, wire=wire)
+                        report.notes.append(f"metal rebuilt as wire: {wire.evidence}")
+                        return polygons, model
+                    except (MeshBuildError, MeshValidationError) as error:
+                        report.notes.append(f"wire parts dropped, traced front kept: {error}")
                 return polygons, assemble_glasses(polygons, params, lens_tint=tint)
             finally:
                 report.time("geometry", started)
@@ -93,7 +104,10 @@ def convert_image_to_glasses(source, output, params=GlassesParameters(),
             started = time.perf_counter()
             try:
                 appearance = extract_appearance(chosen.image, chosen.mask, polygons,
-                                                params.frame_width, materials)
+                                                params.frame_width, materials,
+                                                metal_in_front=model.wire is None,
+                                                untrusted=None if model.wire is None
+                                                else model.wire.untrusted_px)
             except (ValueError, ImageToMeshError) as error:
                 report.failure_stage = "texture"
                 raise TextureGenerationError(f"Texture extraction failed: {error}",

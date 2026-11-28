@@ -6,11 +6,15 @@ swelled where a temple crossed them, noisy photo pixels on 1 mm silver wire, a
 hairline gap round tinted lenses, and level temples that rose above the ears in
 try-on.
 """
+import json
+from pathlib import Path
+import struct
+import tempfile
 import unittest
 
 import cv2
 import numpy as np
-from shapely.geometry import Polygon
+from shapely.geometry import Point, Polygon
 
 from image_to_3d.analysis import analyze_silhouette
 from image_to_3d.appearance import LensTint, _metal_regions, _plain_metal
@@ -20,7 +24,10 @@ from image_to_3d.lens_shape import fit_lens_openings
 from image_to_3d.mesh import mask_to_polygons, scale_polygons_to_cm
 from image_to_3d.metal_rims import regularize_metal_rims
 from image_to_3d.temples import TempleParameters, temple_centerline
+from image_to_3d.curvature import wrap_offset
 from image_to_3d.validation import meshes_intersect
+from image_to_3d.wire_parts import (LEFT_NOSE_PAD, LEFT_PAD_ARM, LEFT_RIM, RIGHT_NOSE_PAD, RIGHT_RIM,
+                                    SECTION_POINTS, WIRE_DEPTH_CM, build_wire_parts, wire_color)
 
 CENTERS = ((300, 210), (700, 210))
 FRAME_BGR, LENS_BGR = (20, 20, 20), (60, 60, 60)
@@ -180,6 +187,118 @@ class TempleTests(unittest.TestCase):
         flat_temple = flat.components[LEFT_TEMPLE]
         near = np.abs(flat_temple.vertices[:, 2] - bend_z) < 0.3
         self.assertAlmostEqual(float(flat_temple.vertices[near, 1].mean()), float(flat.left_pivot[1]), delta=0.1)
+
+
+class WirePartsTests(unittest.TestCase):
+    """Thin metal rims, bridge and pads rebuilt as manufactured wire (wire_parts.py)."""
+
+    @classmethod
+    def setUpClass(cls):
+        from tests.test_visual_fidelity import _convert, browline
+        cls.directory = tempfile.TemporaryDirectory()
+        cls.result = _convert(browline(), cls.directory.name)
+        cls.gltf = _gltf(Path(cls.directory.name) / "x.glb")
+        cls.materials = {material["name"]: material for material in cls.gltf["materials"]}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.directory.cleanup()
+
+    def _openings(self):
+        polygons_cm = scale_polygons_to_cm(mask_to_polygons(self.result.mask), GlassesParameters().frame_width)
+        return sorted(sorted((Polygon(ring) for polygon in polygons_cm for ring in polygon.interiors),
+                             key=lambda opening: -opening.area)[:2], key=lambda opening: opening.centroid.x)
+
+    def test_rims_are_wire_of_one_constant_section(self):
+        wire = self.result.model.wire
+        self.assertIsNotNone(wire)
+        components = self.result.model.components
+        for name, opening in zip((LEFT_RIM, RIGHT_RIM), self._openings()):
+            rim = components[name]
+            self.assertAlmostEqual(np.ptp(rim.vertices[:, 2] - wrap_offset(rim.vertices[:, 0], 14.0, 0.5)),
+                                   WIRE_DEPTH_CM, delta=0.01)
+            # Across the rim where it runs upright, at the outer side of the lens and at
+            # its upper and lower thirds: everywhere one wire width.
+            _, y_min, _, y_max = opening.bounds
+            count = len(rim.vertices) // SECTION_POINTS
+            rings = rim.vertices[:count * SECTION_POINTS].reshape(count, SECTION_POINTS, 3)
+            centres = rings.mean(axis=1)
+            for y in (y_min + (y_max - y_min) / 3, y_max - (y_max - y_min) / 3):
+                outer = np.flatnonzero(centres[:, 0] < opening.centroid.x - 1.0)
+                ring = rings[outer[np.argmin(np.abs(centres[outer, 1] - y))], :, :2]
+                span = np.linalg.norm(ring[:, None] - ring[None], axis=2).max()  # across the wire
+                self.assertAlmostEqual(span, wire.width_cm, delta=0.05 * wire.width_cm)
+
+    def test_rims_follow_the_photographed_lens_shape(self):
+        components = self.result.model.components
+        for name, opening in zip((LEFT_RIM, RIGHT_RIM), self._openings()):
+            front = components[name].vertices
+            inner = [opening.exterior.distance(Point(x, y)) for x, y in front[::7, :2]]
+            # Every wire point lies within one wire width of the traced opening's edge.
+            self.assertLess(max(inner), 1.6 * self.result.model.wire.width_cm + 0.05)
+
+    def test_the_acetate_front_has_no_thin_rims_left(self):
+        front = self.result.model.components[FRONT_FRAME]
+        for opening in self._openings():
+            below = front.vertices[(front.vertices[:, 1] < opening.centroid.y - 0.5)
+                                   & (np.abs(front.vertices[:, 0] - opening.centroid.x) < 1.0)]
+            self.assertEqual(len(below), 0)  # the lower rims are wire, not extruded mask
+
+    def test_pads_sit_behind_the_rims_towards_the_nose(self):
+        components = self.result.model.components
+        for pad_name, rim_name, opening in ((LEFT_NOSE_PAD, LEFT_RIM, self._openings()[0]),
+                                            (RIGHT_NOSE_PAD, RIGHT_RIM, self._openings()[1])):
+            pad, rim = components[pad_name], components[rim_name]
+            beside = rim.vertices[np.abs(rim.vertices[:, 0] - pad.centroid[0]) < 0.3]
+            self.assertLess(pad.bounds[1][2], beside[:, 2].min())          # behind the rim
+            nasal_x = opening.bounds[2] if opening.centroid.x < 0 else opening.bounds[0]
+            self.assertLess(abs(pad.centroid[0] - nasal_x), 0.4)            # by the rim's nasal edge
+            self.assertLess(abs(pad.centroid[0]), abs(opening.centroid.x))  # towards the nose
+            self.assertLess(pad.centroid[1], opening.centroid.y)            # below the lens centre
+        self.assertEqual(self.result.model.report.problems, [])
+
+    def test_each_part_has_its_own_material(self):
+        for name in (LEFT_RIM, RIGHT_RIM, LEFT_PAD_ARM):
+            pbr = self.materials[name]["pbrMetallicRoughness"]
+            self.assertEqual(pbr["metallicFactor"], 1.0)
+            self.assertLessEqual(pbr["roughnessFactor"], 0.4)
+            base = np.array(pbr["baseColorFactor"][:3])
+            self.assertTrue((0.45 < base).all() and (base < 0.8).all(), base)  # silver, not white
+        pad = self.materials[LEFT_NOSE_PAD]
+        self.assertEqual(pad.get("alphaMode"), "BLEND")
+        self.assertLess(pad["pbrMetallicRoughness"]["baseColorFactor"][3], 0.6)
+        front = self.materials[FRONT_FRAME]["pbrMetallicRoughness"]
+        self.assertNotIn("metallicRoughnessTexture", front)  # the front is acetate only
+
+    def test_silver_keeps_the_photographed_hue_at_a_metal_lightness(self):
+        white = cv2.cvtColor(np.uint8([[wire_color((250, 250, 250))]]), cv2.COLOR_RGB2LAB)[0, 0]
+        self.assertAlmostEqual(white[0] * 100 / 255, 84, delta=1.5)
+        warm = wire_color((210, 190, 150))
+        self.assertGreater(warm[0], warm[2] + 10)
+
+    def test_frames_without_metal_keep_their_traced_front(self):
+        image, mask, _ = sunglasses(chord=False)
+        self.assertIsNone(build_wire_parts(image, mask, mask_to_polygons(mask), GlassesParameters()))
+
+    def test_wire_parts_can_be_turned_off(self):
+        from tests.test_visual_fidelity import _convert, browline
+        with tempfile.TemporaryDirectory() as directory:
+            result = _convert(browline(), directory, params=GlassesParameters(wire_parts=False))
+        self.assertIsNone(result.model.wire)
+        self.assertNotIn(LEFT_RIM, result.model.components)
+
+    def test_generation_is_deterministic(self):
+        from tests.test_visual_fidelity import _convert, browline
+        with tempfile.TemporaryDirectory() as directory:
+            again = _convert(browline(), directory)
+        for name, mesh in self.result.model.components.items():
+            np.testing.assert_array_equal(mesh.vertices, again.model.components[name].vertices)
+
+
+def _gltf(path):
+    data = Path(path).read_bytes()
+    length = struct.unpack_from("<I", data, 12)[0]
+    return json.loads(data[20:20 + length])
 
 
 if __name__ == "__main__":

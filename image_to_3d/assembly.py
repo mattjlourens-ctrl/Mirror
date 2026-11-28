@@ -26,7 +26,9 @@ from image_to_3d.hinges import (HingeParameters, build_fallback_bridge, build_hi
 from image_to_3d.mesh import CM_TO_M, scale_polygons_to_cm, write_glb
 from shapely.geometry import MultiPolygon, Polygon
 from image_to_3d.temples import TempleParameters, build_temple
-from image_to_3d.validation import validate_components
+from image_to_3d.validation import meshes_intersect, validate_components
+from image_to_3d.wire_parts import (LEFT_PAD_ARM, LEFT_RIM, RIGHT_PAD_ARM, RIGHT_RIM, WIRE_BRIDGE,
+                                    WIRE_NAMES)
 
 FRONT_FRAME = "front_frame"
 LEFT_TEMPLE = "left_temple"
@@ -47,7 +49,9 @@ MAX_FRAME_THICKNESS_CM = 2.0
 FRAME_MATERIAL = dict(baseColorFactor=(30, 30, 34, 255), metallicFactor=0.0, roughnessFactor=0.35)
 METAL_MATERIAL = dict(baseColorFactor=(170, 170, 175, 255), metallicFactor=0.9,
                       roughnessFactor=0.3)
-PAD_MATERIAL = dict(baseColorFactor=(225, 225, 215, 255), metallicFactor=0.0, roughnessFactor=0.5)
+# Clear silicone pads: a little milky, smooth, mostly see-through.
+PAD_MATERIAL = dict(baseColorFactor=(200, 200, 190, 110), metallicFactor=0.0, roughnessFactor=0.3,
+                    alphaMode="BLEND")
 MATERIALS = {FRONT_FRAME: FRAME_MATERIAL, LEFT_TEMPLE: FRAME_MATERIAL, RIGHT_TEMPLE: FRAME_MATERIAL,
              BRIDGE: FRAME_MATERIAL, LEFT_HINGE: METAL_MATERIAL, RIGHT_HINGE: METAL_MATERIAL,
              LEFT_NOSE_PAD: PAD_MATERIAL, RIGHT_NOSE_PAD: PAD_MATERIAL}
@@ -55,6 +59,7 @@ MATERIALS = {FRONT_FRAME: FRAME_MATERIAL, LEFT_TEMPLE: FRAME_MATERIAL, RIGHT_TEM
 MATERIAL_ROLES = {FRONT_FRAME: "front", LEFT_TEMPLE: "temple", RIGHT_TEMPLE: "temple",
                   BRIDGE: "frame", LEFT_HINGE: "hinge", RIGHT_HINGE: "hinge",
                   LEFT_NOSE_PAD: "pad", RIGHT_NOSE_PAD: "pad"}
+WIRE_ROUGHNESS = 0.3  # polished metal: sharp enough reflections to read as metal, not as white paint
 
 
 @dataclass(frozen=True)
@@ -71,6 +76,9 @@ class GlassesParameters:
     right_temple: TempleParameters = TempleParameters()
     hinge: HingeParameters = HingeParameters()
     nose_pads: bool = False        # most acetate frames have none, so they are opt-in
+    # Thin metal rims, bridge and pads rebuilt as swept wire (wire_parts.py) when
+    # the photo shows them; False keeps them as traced and extruded.
+    wire_parts: bool = True
     # Where the temples rest on the ears, relative to the lens centres. Hinges sit
     # high on most fronts (brow ends, top corners) while the ear's root is a little
     # below the eyes, so real arms slope down to it; level arms point above the ears
@@ -125,6 +133,7 @@ class GlassesModel:
     left_pivot: np.ndarray
     right_pivot: np.ndarray
     lens_tint: object = None # LensTint when the photo shows tinted lenses (model has lens parts)
+    wire: object = None      # WireParts when thin metal parts were rebuilt as wire
 
 
 def _contacts(components):
@@ -133,6 +142,8 @@ def _contacts(components):
              (LEFT_HINGE, LEFT_TEMPLE), (RIGHT_HINGE, RIGHT_TEMPLE),
              (FRONT_FRAME, LEFT_NOSE_PAD), (FRONT_FRAME, RIGHT_NOSE_PAD), (FRONT_FRAME, BRIDGE),
              (FRONT_FRAME, LEFT_LENS), (FRONT_FRAME, RIGHT_LENS)]
+    if LEFT_PAD_ARM in components:  # wire pads hang from their arms (wire_parts), not the front
+        pairs = [pair for pair in pairs if pair not in ((FRONT_FRAME, LEFT_NOSE_PAD), (FRONT_FRAME, RIGHT_NOSE_PAD))]
     return [pair for pair in pairs if pair[0] in components and pair[1] in components]
 
 
@@ -173,11 +184,32 @@ def build_lenses(polygons_cm, params):
     return lenses
 
 
-def assemble_glasses(polygons, params=GlassesParameters(), lens_tint=None):
+def _wire_contacts(components, wire):
+    """Required wire contacts, plus metal parts that happen to touch the front, a lens or each other.
+
+    A rim's end in the bridge's, or a pad arm against a lens edge, is how the real
+    parts are soldered or seated; a wire through a temple or hinge is still an error.
+    """
+    contacts = [pair for pair in wire.contacts if pair[0] in components and pair[1] in components]
+    declared = {frozenset(pair) for pair in contacts}
+    neighbours = [FRONT_FRAME, LEFT_LENS, RIGHT_LENS, *WIRE_NAMES]
+    for name in WIRE_NAMES:
+        for other in neighbours:
+            if name == other or name not in components or other not in components:
+                continue
+            if frozenset((name, other)) not in declared and meshes_intersect(components[name], components[other]):
+                contacts.append((name, other))
+                declared.add(frozenset((name, other)))
+    return contacts
+
+
+def assemble_glasses(polygons, params=GlassesParameters(), lens_tint=None, wire=None):
     """Build every component from traced outline polygons; raises if the result is invalid.
 
     lens_tint -- a LensTint to add tinted lens sheets in the two largest
                  openings (sunglasses); None leaves the openings empty
+    wire      -- WireParts (wire_parts.build_wire_parts): the front is built from
+                 its acetate outline and its rims, bridge and pads are added
     """
     params.validate()
     polygons_cm = scale_polygons_to_cm(polygons, params.frame_width)
@@ -196,8 +228,10 @@ def assemble_glasses(polygons, params=GlassesParameters(), lens_tint=None):
             float(depth_at(np.array([anchor]))[0])
         hinges[side] = build_hinge(anchor, side, params.frame_width, thickness,
                                    params.frame_curvature, params.hinge)
+    front_cm = polygons_cm if wire is None else wire.acetate_cm
     components = {
-        FRONT_FRAME: build_curved_frame(polygons_cm, params.frame_thickness, params.frame_curvature,
+        FRONT_FRAME: build_curved_frame(front_cm, params.frame_thickness, params.frame_curvature,
+                                        frame_width=None if wire is None else params.frame_width,
                                         depth_at=depth_at),
         LEFT_TEMPLE: build_temple(hinges[-1].pivot, -1, _resting(params.left_temple, hinges[-1].pivot,
                                                                    polygons_cm, params)),
@@ -211,13 +245,18 @@ def assemble_glasses(polygons, params=GlassesParameters(), lens_tint=None):
         components[BRIDGE] = bridge
     if lens_tint is not None:
         components.update(build_lenses(polygons_cm, params))
-    if params.nose_pads:
+    if wire is not None:
+        components.update(wire.parts)
+    if params.nose_pads and LEFT_NOSE_PAD not in components:
         for name, side in ((LEFT_NOSE_PAD, -1), (RIGHT_NOSE_PAD, 1)):
             components[name] = build_nose_pad(estimate_nose_pad_anchor(polygons_cm, side), side,
                                               *shape)
 
+    contacts = _contacts(components)
+    if wire is not None:
+        contacts += _wire_contacts(components, wire)
     report = validate_components(
-        components, _contacts(components),
+        components, contacts,
         check_self=[name for name in (FRONT_FRAME, LEFT_TEMPLE, RIGHT_TEMPLE, BRIDGE)
                     if name in components])
     if not report.ok:
@@ -226,7 +265,8 @@ def assemble_glasses(polygons, params=GlassesParameters(), lens_tint=None):
                         openings=sum(len(polygon.interiors) for polygon in polygons_cm),
                         nose_support=_nose_support(components, bridge is not None),
                         left_pivot=hinges[-1].pivot, right_pivot=hinges[1].pivot,
-                        lens_tint=lens_tint if LEFT_LENS in components else None)
+                        lens_tint=lens_tint if LEFT_LENS in components else None,
+                        wire=wire)
 
 
 def _lens_material(name, tint):
@@ -246,9 +286,25 @@ def _lens_material(name, tint):
 PHOTO_SPECULAR_FACTOR = 0.25  # share of the usual 4% dielectric reflection on the photo-textured front
 
 
-def _export_mesh(name, mesh, appearance, lens_tint=None):
+def wire_material(name, color, roughness=WIRE_ROUGHNESS):
+    """Polished metal in the photographed hue (wire_parts.wire_color): one plain base colour.
+
+    Its shine is the renderer's environment reflected, as on real metal, not
+    photo pixels: fully metallic, with roughness low enough that the reflections
+    keep their contrast (at higher roughness they blur into a flat white).
+    """
+    from image_to_3d.appearance import linear_factor
+    return trimesh.visual.material.PBRMaterial(name=name, baseColorFactor=(*linear_factor(color), 255),
+                                               metallicFactor=1.0, roughnessFactor=roughness)
+
+
+def _export_mesh(name, mesh, appearance, lens_tint=None, wire=None):
     """A copy in metres, carrying its material, and the texture for the front frame."""
-    if name in (LEFT_LENS, RIGHT_LENS):
+    if name in WIRE_NAMES:
+        metres = mesh.copy()
+        roughness = WIRE_ROUGHNESS if appearance is None else appearance.settings.metal_roughness
+        metres.visual = trimesh.visual.TextureVisuals(material=wire_material(name, wire.color, roughness))
+    elif name in (LEFT_LENS, RIGHT_LENS):
         metres = mesh.copy()
         metres.visual = trimesh.visual.TextureVisuals(material=_lens_material(name, lens_tint))
     elif appearance is not None and name == FRONT_FRAME:
@@ -272,7 +328,7 @@ def export_model_glb(model, path, appearance=None):
     """
     scene = trimesh.Scene()
     for name, mesh in model.components.items():
-        scene.add_geometry(_export_mesh(name, mesh, appearance, model.lens_tint), node_name=name,
+        scene.add_geometry(_export_mesh(name, mesh, appearance, model.lens_tint, model.wire), node_name=name,
                            geom_name=name)
     extensions = None
     if appearance is not None and FRONT_FRAME in model.components:

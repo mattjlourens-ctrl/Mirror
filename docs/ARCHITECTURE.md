@@ -297,9 +297,33 @@ The assembly also changed in two ways. Lens sheets reach 0.5 mm into the rim gro
 
 `visual_fidelity` also reports `lens_edge_support` (the share of each lens outline within 1.5 px of a photo edge) and `render_L_iqr` per colour class. `tests/test_render_quality.py` pins each of these fixes.
 
+**Metal as manufactured wire** (`wire_parts.py`, on by default, `GlassesParameters.wire_parts`). When the front has metal parts, thin rims, the bridge and nose pads are rebuilt as separate components instead of being extruded from the mask. A traced 1 mm wire follows every shadow and crossing (up to 2× its width), is stair-stepped, and its bridge breaks into fragments.
+
+- **Rims.** Each lens opening is fitted as a robust 16-harmonic polar curve (the `lens_shape` fit; a notch where a temple or pad arm crossed is an outlier). The fit is walked round. Where the frame outward of it is thinner than 2 % of the frame width, it is wire; thick stretches under 1 cm between wire are crossings. A stretch whose photo shows under 30 % metal stays as traced acetate.
+  - A rim whose brow edge shows the photographed silver line (≥ 40 % light pixels) becomes one closed loop, as browline rims are made. The brow then steps back 0.9 wire widths behind it.
+  - Otherwise the rim's ends run 2 mm into the brow.
+  - The tube is one constant rounded section. Its width is the median width of the photo's metal (local swellings don't count), clamped to 0.6–1.8 mm. Its depth is 1.5 mm. It is offset half a width outward from the fitted opening, so the lens keeps its photographed shape.
+- **Bridge.** Light, neutral frame between the lenses (L* > 45) is metal. When the brows stand apart without it, one arch y = a + bx², symmetric about the centre, is fitted to the top of the middle 70 % of it, with ends inside both brows. Its broken traced shape and the pad-arm roots go.
+- **Pads.** Clear silicone (alpha-blended) on metal arms from each rim's nasal side, 20 % of the lens height below its centre.
+- **Acetate front.** It keeps only the broad parts: thin parts that the wire replaces (and stubs hanging off them) are removed by a morphological opening (radius 1.05 % of the frame width), then the edges are smoothed by 0.4 mm. Light photo pixels within 1.5 wire widths of a wire are untrusted in its texture, so the brow carries no grey slivers of wire. It has no metal map.
+- **Materials.** Wire is fully metallic, roughness 0.3, one plain colour: the photographed hue at L* 84 (about 64 % reflectance, as steel or nickel). The photo's own colour of a polished wire is the studio it reflects (L* ~90 in its core): as a base colour it read as white paint. Its shine is the renderer's environment, with enough contrast at this roughness to read as metal.
+- **Fallbacks.** The traced front is kept, and a note is added to the generation report, when there is no metal, no two lens openings, less than 30 % of the area left as acetate, hinge anchors not on acetate (metal end pieces), or when the assembled model fails validation. Contacts between metal parts and the front, the lenses or each other are declared where they meet. A wire through a temple or hinge is still an error.
+
+The browline photo before → after:
+- lower rims: 1.34 / 1.44 mm → 0.96 / 0.96 mm (photo 0.96);
+- right lower-rim width variation (coefficient of variation): 0.37 → 0.12;
+- rim breaks: 0;
+- projected precision: 0.950 → 0.973. Recall fell 0.961 → 0.914, because the photo's pad-arm roots and double bridge wire aren't modelled.
+
+`visual_fidelity` reports `lower_rims` (width spread and breaks below each lens, measured in each image against its own opening) and `metal_speckle`, lightness variation along the centre lines of the rendered silver. Polished wire scores higher on `metal_speckle` than the old flat texture did, because environment reflections vary along a curving tube; judge material from the renders, not from that number.
+
 ## Detailed limitations
 
 - **Geometry is estimated.** Only the outline comes from the photo. Depth, curvature, temples and hinges are parametric defaults. The front is a uniform-thickness sheet with square edges.
+- **Wire parts.**
+  - Only rims around the two lens openings, an arched bridge and nose pads are rebuilt as wire. Double bridges, top bars (aviators) and metal end pieces stay traced, or keep the whole front traced.
+  - Pad size and arm shape are defaults; the photographed pads aren't measured.
+  - A rim's wire runs along the fitted opening, so a lens shape the Fourier fit can't follow (strongly non-star-shaped) keeps its traced outline, only lightly smoothed.
 - **Input requirements.** The backdrop must be plain: white, grey, tinted, a gentle gradient or transparent. Busy or textured backgrounds are refused. Yaw up to about 50° is rectified (tested to 35°); beyond about 60° the far lens is too foreshortened and the photo is refused. Rectification assumes a planar, symmetric front and an assumed focal length, so frame height relative to width can be off by a few percent on angled photos. Dark lenses are opened only when there is evidence for a boundary: a lightness difference of at least 5 L between lens and rim, backed by a visible closed edge. Lenses indistinguishable from the frame are refused. Where a temple is seen through a dark lens, the convex completion can leave a small chamfer at a lens corner. On strongly angled photos, the texture can pick up a sliver of a hinge stud or backdrop at the near end piece. Lens tint is one flat colour: gradient tints, mirror coatings and photographed reflections are not reproduced on the lens. Frames with almost no contrast against the backdrop (about 5 Lab units, e.g. clear acetate on grey) can't be separated. A frame that touches three or four photo edges is accepted when it covers under 35% of the border (a tight product crop); more than that is treated as background leaking into the silhouette. Photographed temples are separated only when they leave the front region as thin elongated parts; a temple lying entirely in front of the frame, or one too thick to tell from the rim, is not. Partial lens arcs are not completed: a lens whose rim is broken in every candidate segmentation is still refused. Opening cleanup can remove thin real details.
 - **Occlusion.** Something covering an end piece or lens is trimmed using the mirrored side, but where it covers the rim itself, the rim keeps the occluder's colour in the texture.
 - **Appearance.** Photographed lighting is baked into the front texture. Edge highlights brighter than the background threshold are lost with the background. Unseen surfaces are estimates, and the temples are a single colour.
