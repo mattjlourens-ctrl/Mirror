@@ -194,7 +194,9 @@ def estimate_pose(analysis):
 
 
 def rectify(image, mask, analysis, pose):
-    """(image, mask) warped to the front view described by `pose`, or None.
+    """(image, mask, homography) warped to the front view described by `pose`, or None.
+
+    The homography maps photo pixels to rectified pixels.
 
     Output resolution is chosen so no part of the frame is downsampled, which
     keeps thin rims intact; then the mask is re-cleaned.
@@ -225,7 +227,7 @@ def rectify(image, mask, analysis, pose):
     warped_mask = clean_mask(np.where(warped_mask > 127, 255, 0).astype(np.uint8))
     warped_image = cv2.warpPerspective(image, matrix, (width, height), flags=cv2.INTER_LINEAR,
                                        borderMode=cv2.BORDER_REPLICATE)
-    return warped_image, warped_mask
+    return warped_image, warped_mask, matrix
 
 
 TRIM_TOLERANCE = 0.02       # of the frame width: slack when comparing with the mirror image
@@ -330,7 +332,10 @@ def _drop_cut_loose(trimmed, removed):
     return result
 
 
-def trim_unsupported_ends(mask, analysis):
+RIM_PROTECTION = 1.25       # rim widths around each lens kept by the protected retry
+
+
+def trim_unsupported_ends(mask, analysis, protect_rims=False):
     """Remove material that one side of the frame has and the mirrored side doesn't.
 
     Targets what only one side shows: temples seen in a three-quarter view (the
@@ -342,8 +347,10 @@ def trim_unsupported_ends(mask, analysis):
         imperfectly rectified rim is never shaved;
       - material lying deep inside where the other lens, mirrored, is open goes.
     Only applied when the pose is already frontal (lenses match when mirrored),
-    and never to more than MAX_TRIM_FRACTION of the frame. Returns the trimmed
-    mask, or None when nothing should change.
+    and never to more than MAX_TRIM_FRACTION of the frame. With protect_rims,
+    nothing within RIM_PROTECTION rim widths of a lens goes: a retry for frames
+    whose imperfect mirror match would otherwise cut a rim open. Returns the
+    trimmed mask, or None when nothing should change.
     """
     pair = analysis.pair
     if pair is None or pair.mirror_iou() < MIN_TRIM_SYMMETRY:
@@ -387,6 +394,8 @@ def trim_unsupported_ends(mask, analysis):
     middle = (columns >= pair.left.bounds[0]) & (columns <= pair.right.bounds[2])
     stray = (base > 0) & ~support & middle & (reach > STRAY_REACH * rim)
     unsupported = arms | one_sided | stray | ((mask > 0) & open_elsewhere)
+    if protect_rims:
+        unsupported &= reach > RIM_PROTECTION * rim
 
     total = np.count_nonzero(mask)
     if unsupported.sum() < MIN_TRIM_FRACTION * total or unsupported.sum() > MAX_TRIM_FRACTION * total:

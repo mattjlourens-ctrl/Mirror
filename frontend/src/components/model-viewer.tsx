@@ -20,16 +20,16 @@ export function ModelViewer({ modelUrl, label }: { modelUrl: string; label: stri
     (async () => {
       const THREE = await import("three");
       const { GLTFLoader } = await import("three/examples/jsm/loaders/GLTFLoader.js");
+      const { RoomEnvironment } = await import("three/examples/jsm/environments/RoomEnvironment.js");
+      const { applyStudioLighting } = await import("@/lib/ar/lighting");
       const element = container.current;
       if (disposed || !element) return;
 
       const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
       renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
       const scene = new THREE.Scene();
-      scene.add(new THREE.HemisphereLight(0xffffff, 0x888888, 2.2));
-      const light = new THREE.DirectionalLight(0xffffff, 1.6);
-      light.position.set(0.3, 0.6, 1);
-      scene.add(light);
+      // The same light as try-on, so the preview shows the colours you'll wear.
+      const environment = applyStudioLighting(THREE, RoomEnvironment, renderer, scene);
       const camera = new THREE.PerspectiveCamera(28, 1, 0.001, 10);
 
       const resize = () => {
@@ -43,11 +43,13 @@ export function ModelViewer({ modelUrl, label }: { modelUrl: string; label: stri
       try {
         gltf = await new GLTFLoader().loadAsync(modelUrl);
       } catch {
+        environment.dispose();
         renderer.dispose();
         if (!disposed) setState("error");
         return;
       }
       if (disposed) {
+        environment.dispose();
         renderer.dispose();
         return;
       }
@@ -93,6 +95,7 @@ export function ModelViewer({ modelUrl, label }: { modelUrl: string; label: stri
             });
           }
         });
+        environment.dispose();
         renderer.dispose();
         renderer.domElement.remove();
       };

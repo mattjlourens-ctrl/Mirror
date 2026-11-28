@@ -15,6 +15,7 @@ Technical reference for Mirror's two halves: the live try-on app and the `image_
 - [GLB format](#glb-format)
 - [Generator options](#generator-options)
 - [Validation and performance](#validation-and-performance)
+- [Visual fidelity](#visual-fidelity)
 - [Detailed limitations](#detailed-limitations)
 
 ## Live pipeline
@@ -175,6 +176,8 @@ Median stage times with recovery: decode 0.01 s, segmentation 0.21 s, pose 0.12 
 - **Texture.** The photo is cropped to the frame. Pixels within 2 px of the silhouette blend frame and background, so they aren't trusted. Every other texel, including background and lens openings, takes the nearest trusted pixel's colour, via OpenCV's labelled distance transform. Texture filtering therefore never reaches the background, white or transparent. Photographed highlights, shadows and patterns stay on the front as photographed; one photo can't separate lighting from material.
 - **Unseen surfaces.** The texture has a second half, holding a copy with CIELAB lightness capped at the frame's 75th percentile, with hue and chroma unchanged. Side walls and the back sample this copy at the same X and Y as the front. Patterns therefore continue around edges without stretching photographed reflections across them.
 - **UVs.** Generation already maps photo pixels to centimetres: crop, scale to the working size, then centre and scale with Y flipped. UVs invert that mapping from each vertex's X and Y. Curvature changes only Z, so UVs don't depend on it, and the front isn't rebuilt for texturing. Faces with normal Z above 0.5 use the photo half. Vertices are split only where the two halves meet, so the front surface has no seams.
+- **Metal and non-metal.** `_metal_regions` classifies the front per connected *thin* region (narrower than 1.5% of the frame width, so a brow never qualifies). A region is metal when most of its pixels are light (L\* > 45), nearly neutral (chroma < 12) and banded (L\* std > 8 over 5 px: a polished wire's bright core between dark edge lines). The front then carries a glTF metallic-roughness texture: metal 1 at roughness 0.35, dielectric elsewhere at `frame_roughness`. `roughnessFactor` stays `frame_roughness`, so renderers without the texture (the desktop app) are unchanged. Gold or coloured wire, and anything uncertain, stays dielectric.
+- **Second reflection.** The photo already shows the studio's reflections, so the front adds only a quarter of the usual dielectric reflection (`KHR_materials_specular`, `specularFactor` 0.25, written into the GLB after export). Without this, the room environment's 4% reflection alone doubled the brightness of black acetate.
 - **Estimated colours.** The frame colour is the median of the flattened copy over trusted pixels. The temple colour is the same median over the outer 12% of the frame on each side, the end pieces where temples attach. Hinges match the frame unless `--hinge-material metal` is given.
 
 ## GLB format
@@ -243,6 +246,56 @@ The tortoiseshell input was made by painting a procedural pattern over the photo
 | 1920×1080 | 9 | 39 | not measured |
 
 Texturing adds about 10% to the mesh render. The wireframe renders in about 2 ms. Loading a model, including render arrays and the texture pyramid, takes about 75 ms once; later loads reuse the cache.
+
+## Visual fidelity
+
+A structurally valid GLB isn't the goal; it must look like the photo. These steps, all classical and deterministic, close the gaps measured on a three-quarter browline photo (black acetate brow, 0.9 mm silver lower rims):
+
+- **Faint edges** (`segmentation.trim_faint_edges`, applied in `recovery._refine_edges`). A backdrop threshold low enough to keep a thin light rim closed also takes in its soft shadow, which can double the rim's width. Outline pixels are dropped when they are both under 35% of the frame's contrast and under 40% of the frame material within 7 px, lie within 4 px of the outline, and connect to the backdrop. The mask's Zhang–Suen skeleton (`cv2.ximgproc.thinning`) always stays, so no rim can break. This only runs on backdrop-threshold silhouettes, and the result is kept only if it has the same lens pair, no new problems, symmetry within 0.01, and loses at most 25% of the frame.
+- **Outline smoothing** (`mesh._smoothed`). Traced contours are smoothed along their length (Gaussian, σ 1.5 working px ≈ 0.2 mm) before simplification. Corners are kept: a turn sharper than 55° over 5 px of a lightly smoothed contour. Smoothing is dropped for a polygon whose area changes by more than 3% or that loses a hole. Grown outlines are clipped to the content's pixel box.
+- **Depth from local width** (`curvature.local_depth`). The rear surface sits at `clamp(1.5 × local width, 1.5 mm, frame_thickness)` behind the front. A wire rim is about 2 mm deep and a brow the full 4 mm. The front surface, outline and wrap are unchanged, and the mesh stays a closed volume. Hinges mount on the local depth at their anchor. Tinted lens sheets sit within the shallowest rim.
+- **Hinge anchor.** At the end zone's area centre, not the middle of its bounding box, so a browline hinge sits on the brow end rather than below it.
+- **Stub trimming retry.** When the one-sided trim would cut a rim open (because the lenses' mirror match is imperfect), it is retried with everything within 1.25 rim widths of a lens protected. This removes a temple stub left at an end piece.
+- **Colour space.** glTF colour factors are linear; temple, hinge, frame and pad factors are now written in linear light (`appearance.linear_factor`). The desktop loader converts them back to sRGB, so the desktop rendering is unchanged within 8-bit rounding.
+- **Lighting** (`frontend/src/lib/ar/lighting.ts`). Try-on and the preview viewer share one calibrated set-up: RoomEnvironment at 0.5, hemisphere at 0.35, key light at 0.7. That is roughly unit exposure on a surface facing the camera, so the photo texture reproduces the photo. Before, the try-on summed to about 1.9× and the viewer to about 3.5× (with no environment, so metal would render black there).
+
+**Measuring it.** `uv run python -m tools.visual_fidelity photo.jpg out/` generates the model and renders it with the website's own `ArScene`. The renderer is `tools/render_glb/render.mjs`, which serves the frontend's TypeScript with types stripped to headless Chrome. The tool produces:
+- an orthographic view registered pixel-for-pixel to the rectified photo, through the generator's own cm↔pixel mapping, so perspective never counts as a defect;
+- that view warped back into the original angled photo with the inverse rectification homography;
+- model views from the front, three-quarter and side, and AR views from straight ahead, turned left and right, and looking down.
+
+`metrics.json` reports:
+- silhouette precision, recall and F1 against the photo's frame pixels (shadows excluded);
+- lens IoU;
+- brow and lower-rim widths in mm;
+- median CIE76 ΔE for dark and metal pixels;
+- symmetry, outline roughness and sharp-turn share;
+- mesh quality;
+- hinge gaps and temple splay;
+- timings.
+
+**Model vs. try-on.** `uv run python -m tools.ar_alignment face.jpg out/` separates model defects from AR defects. It draws a calibration frame (14 cm wide, lens centres 6.4 cm apart, unlit markers at the lenses, bridge and hinges) on a still camera frame. The drawing goes through the site's own steps: mirror, MediaPipe, `estimateHeadPose`, `autoFit`, `ArScene`. It reports, in mm at the face:
+- lens centres against the irises (468/473);
+- the bridge against landmark 168;
+- lens spacing against iris spacing, and frame width against cheek width;
+- lens-line tilt against the eye line;
+- where each marker was actually drawn against where the transform maths puts it.
+
+`--roll` and `--scale` transform the frame first; `--glb` and `--hints` measure a generated model instead. `ar-math.test.ts` checks the same registration with synthetic landmarks at known yaw, pitch and roll.
+
+`projected_silhouette` rasterises by coverage, with 8× supersampling. Plain `fillPoly` also paints every outline pixel, which overstated a 1 mm rim by about 0.3 mm.
+
+`tests/test_visual_fidelity.py` runs the geometric part without a browser (`geometry_fidelity`, a rasterised projection of the front) as regression floors.
+
+**Render-quality stages.** Three stages run after pose correction, each kept only if the frame still analyses as sound, with no new problems and no loss of symmetry:
+
+- `lens_shape.fit_lens_openings` fits each opening as a polar Fourier curve (16 harmonics). A shared, robust (Tukey) fit of both lenses, one mirrored, finds what the pair agrees on; a ridge-damped per-lens correction keeps each lens's own shape. The mask changes only where curve and trace differ by more than max(1.5 px, 1.2 % of the lens size): a chord cut across a corner, a notch. When lens and rim differ in colour, the photo must agree with each change; tinted lenses leave it to the geometry.
+- `metal_rims.regularize_metal_rims` trims metal (thin, light, neutral parts) to 1.25 × its median traced width about its centre line. It only removes pixels and never touches acetate or junctions, so a rim can't break.
+- In the texture, metal texels become one plain silver (the median wire colour): a 1 mm wire has no trusted texels of its own, and filling it from the nearest ones painted streaks. Frames where metal is under 2 % of the front (bevel highlights on acetate) get no metal.
+
+The assembly also changed in two ways. Lens sheets reach 0.5 mm into the rim groove, which hides the light ring that showed round tinted lenses. Temples slope from the hinge to an ear rest 3 mm below the lens centres (`GlassesParameters.ear_rest_above_lens`, from MediaPipe's canonical face: landmark 127 against 168), instead of running level and pointing above the ears.
+
+`visual_fidelity` also reports `lens_edge_support` (the share of each lens outline within 1.5 px of a photo edge) and `render_L_iqr` per colour class. `tests/test_render_quality.py` pins each of these fixes.
 
 ## Detailed limitations
 

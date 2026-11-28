@@ -177,7 +177,10 @@ def _material_of(mesh):
         texture = np.ascontiguousarray(np.asarray(image.convert("RGB"))[..., ::-1])
     if color is None:
         return (DEFAULT_COLOR_BGR if texture is None else (255, 255, 255)), gloss, texture
-    red, green, blue = (int(channel) for channel in np.asarray(color)[:3])
+    # glTF colour factors are linear light; the renderer works in sRGB pixel values.
+    linear = np.asarray(color, dtype=np.float64)[:3] / 255.0
+    srgb = np.where(linear <= 0.0031308, 12.92 * linear, 1.055 * np.power(linear, 1 / 2.4) - 0.055)
+    red, green, blue = (int(round(255 * channel)) for channel in np.clip(srgb, 0, 1))
     return (blue, green, red), gloss, texture
 
 

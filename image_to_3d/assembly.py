@@ -11,7 +11,7 @@ glasses_3d.py and head_pose.py:
 Parts that are meant to overlap, like a hinge in the frame, stay separate shells,
 so the model is an assembly and not one watertight solid.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from pathlib import Path
 
@@ -19,7 +19,7 @@ import numpy as np
 import trimesh
 
 from image_to_3d.appearance import textured_frame_mesh
-from image_to_3d.curvature import build_curved_frame
+from image_to_3d.curvature import build_curved_frame, local_depth
 from image_to_3d.errors import MeshValidationError
 from image_to_3d.hinges import (HingeParameters, build_fallback_bridge, build_hinge,
                                 build_nose_pad, estimate_hinge_anchor, estimate_nose_pad_anchor)
@@ -39,7 +39,7 @@ BRIDGE = "bridge"
 LEFT_LENS = "left_lens"
 RIGHT_LENS = "right_lens"
 LENS_THICKNESS_CM = 0.12
-LENS_INSET_CM = 0.03          # gap between a lens and its rim, so they never touch
+LENS_GROOVE_CM = 0.05         # how far a lens reaches into its rim, as into a real lens groove
 
 MAX_CURVATURE_FRACTION = 0.25  # of the frame width: beyond this the edge slope passes 45 degrees
 MAX_FRAME_THICKNESS_CM = 2.0
@@ -63,10 +63,22 @@ class GlassesParameters:
     frame_width: float = 14.0      # outer edge to outer edge, as in GlassesDimensions
     frame_thickness: float = 0.4   # front to rear along Z
     frame_curvature: float = 0.5   # how far the outer edges sit behind the centre
+    # Depth follows the frame's local width (a thin wire rim is shallow, a broad
+    # brow is frame_thickness deep); 0 gives every part frame_thickness.
+    depth_per_width: float = 1.5
+    min_frame_thickness: float = 0.15
     left_temple: TempleParameters = TempleParameters()
     right_temple: TempleParameters = TempleParameters()
     hinge: HingeParameters = HingeParameters()
     nose_pads: bool = False        # most acetate frames have none, so they are opt-in
+    # Where the temples rest on the ears, relative to the lens centres. Hinges sit
+    # high on most fronts (brow ends, top corners) while the ear's root is a little
+    # below the eyes, so real arms slope down to it; level arms point above the ears
+    # and stick up past the head. On MediaPipe's canonical face, which try-on fits
+    # to, the lens centres sit at the nose bridge (landmark 168, y 3.27) less 0.6 cm,
+    # and the face outline at the upper ear root (landmark 127) is at y 2.36: 0.3 cm
+    # lower. None keeps level arms.
+    ear_rest_above_lens: float | None = -0.3
 
     def validate(self):
         values = (self.frame_width, self.frame_thickness, self.frame_curvature)
@@ -76,11 +88,32 @@ class GlassesParameters:
             raise ValueError("frame width must be positive")
         if not 0 < self.frame_thickness <= MAX_FRAME_THICKNESS_CM:
             raise ValueError(f"frame thickness must be in (0, {MAX_FRAME_THICKNESS_CM}] cm")
+        if not (math.isfinite(self.depth_per_width) and self.depth_per_width >= 0
+                and math.isfinite(self.min_frame_thickness) and self.min_frame_thickness > 0):
+            raise ValueError("depth per width must be >= 0 and the minimum thickness positive")
         if not 0 <= self.frame_curvature <= MAX_CURVATURE_FRACTION * self.frame_width:
             raise ValueError("frame curvature must be between 0 and a quarter of the frame width")
+        if self.ear_rest_above_lens is not None and not math.isfinite(self.ear_rest_above_lens):
+            raise ValueError("the ear rest height must be a finite number")
         self.left_temple.validate()
         self.right_temple.validate()
         self.hinge.validate()
+
+
+MAX_REST_DROP_CM = 2.0
+
+
+def _resting(temple, pivot, polygons_cm, params):
+    """The temple sloping from its hinge down to the ear rest height (see GlassesParameters)."""
+    if params.ear_rest_above_lens is None or temple.rest_drop:
+        return temple
+    openings = sorted((ring for polygon in polygons_cm for ring in polygon.interiors),
+                      key=lambda ring: -Polygon(ring).area)[:2]
+    if len(openings) < 2:
+        return temple
+    lens_y = float(np.mean([Polygon(ring).centroid.y for ring in openings]))
+    drop = float(pivot[1]) - (lens_y + params.ear_rest_above_lens)
+    return replace(temple, rest_drop=min(max(drop, 0.0), MAX_REST_DROP_CM, temple.length / 2))
 
 
 @dataclass(frozen=True)
@@ -98,7 +131,8 @@ def _contacts(components):
     """Pairs that are meant to overlap, among the components present."""
     pairs = [(FRONT_FRAME, LEFT_HINGE), (FRONT_FRAME, RIGHT_HINGE),
              (LEFT_HINGE, LEFT_TEMPLE), (RIGHT_HINGE, RIGHT_TEMPLE),
-             (FRONT_FRAME, LEFT_NOSE_PAD), (FRONT_FRAME, RIGHT_NOSE_PAD), (FRONT_FRAME, BRIDGE)]
+             (FRONT_FRAME, LEFT_NOSE_PAD), (FRONT_FRAME, RIGHT_NOSE_PAD), (FRONT_FRAME, BRIDGE),
+             (FRONT_FRAME, LEFT_LENS), (FRONT_FRAME, RIGHT_LENS)]
     return [pair for pair in pairs if pair[0] in components and pair[1] in components]
 
 
@@ -108,25 +142,33 @@ def _nose_support(components, has_bridge):
 
 
 def _lens_outlines(polygons_cm, count=2):
-    """The largest lens openings, inset from their rims, left to right."""
+    """The largest lens openings, grown into their rims, left to right.
+
+    A lens that stopped short of the rim left a hairline gap all round it, which
+    the backdrop (or skin, in try-on) showed through. Reaching into the rim hides
+    the edge inside the frame, as a real lens sits in its groove.
+    """
     openings = sorted((Polygon(ring) for polygon in polygons_cm for ring in polygon.interiors),
                       key=lambda opening: -opening.area)[:count]
-    insets = [opening.buffer(-LENS_INSET_CM, join_style="mitre") for opening in openings]
+    insets = [opening.buffer(LENS_GROOVE_CM, join_style="mitre") for opening in openings]
     insets = [max(inset.geoms, key=lambda part: part.area) if isinstance(inset, MultiPolygon) else inset
               for inset in insets if not inset.is_empty]
     return sorted(insets, key=lambda inset: inset.centroid.x)
 
 
 def build_lenses(polygons_cm, params):
-    """{name: mesh} for two lens sheets following the frame's wrap, centred in its depth."""
+    """{name: mesh} for two lens sheets following the frame's wrap, inside its shallowest rim."""
     outlines = _lens_outlines(polygons_cm)
     if len(outlines) != 2:
         return {}
     thickness = min(LENS_THICKNESS_CM, params.frame_thickness / 2)
+    # Thin rims are only min_frame_thickness deep (local_depth); the lens sits within them.
+    rim = params.frame_thickness if params.depth_per_width == 0 else \
+        min(params.frame_thickness, max(params.min_frame_thickness, thickness))
     lenses = {}
     for name, outline in zip((LEFT_LENS, RIGHT_LENS), outlines):
         mesh = build_curved_frame([outline], thickness, params.frame_curvature, params.frame_width)
-        mesh.apply_translation((0, 0, -(params.frame_thickness - thickness) / 2))
+        mesh.apply_translation((0, 0, -(rim - thickness) / 2))
         lenses[name] = mesh
     return lenses
 
@@ -141,12 +183,26 @@ def assemble_glasses(polygons, params=GlassesParameters(), lens_tint=None):
     polygons_cm = scale_polygons_to_cm(polygons, params.frame_width)
     shape = (params.frame_width, params.frame_thickness, params.frame_curvature)
 
-    hinges = {side: build_hinge(estimate_hinge_anchor(polygons_cm, side, params.hinge), side,
-                                *shape, params.hinge) for side in (-1, 1)}
+    depth_at = None
+    if params.depth_per_width > 0:
+        depth_at = local_depth(polygons_cm, params.depth_per_width,
+                               min(params.min_frame_thickness, params.frame_thickness),
+                               params.frame_thickness)
+    hinges = {}
+    for side in (-1, 1):
+        anchor = estimate_hinge_anchor(polygons_cm, side, params.hinge)
+        # Mounted on the end piece's rear surface, which is shallow on a thin metal frame.
+        thickness = params.frame_thickness if depth_at is None else \
+            float(depth_at(np.array([anchor]))[0])
+        hinges[side] = build_hinge(anchor, side, params.frame_width, thickness,
+                                   params.frame_curvature, params.hinge)
     components = {
-        FRONT_FRAME: build_curved_frame(polygons_cm, params.frame_thickness, params.frame_curvature),
-        LEFT_TEMPLE: build_temple(hinges[-1].pivot, -1, params.left_temple),
-        RIGHT_TEMPLE: build_temple(hinges[1].pivot, 1, params.right_temple),
+        FRONT_FRAME: build_curved_frame(polygons_cm, params.frame_thickness, params.frame_curvature,
+                                        depth_at=depth_at),
+        LEFT_TEMPLE: build_temple(hinges[-1].pivot, -1, _resting(params.left_temple, hinges[-1].pivot,
+                                                                   polygons_cm, params)),
+        RIGHT_TEMPLE: build_temple(hinges[1].pivot, 1, _resting(params.right_temple, hinges[1].pivot,
+                                                                 polygons_cm, params)),
         LEFT_HINGE: hinges[-1].mesh,
         RIGHT_HINGE: hinges[1].mesh,
     }
@@ -187,6 +243,9 @@ def _lens_material(name, tint):
         metallicFactor=0.0, roughnessFactor=0.08, alphaMode="BLEND", doubleSided=False)
 
 
+PHOTO_SPECULAR_FACTOR = 0.25  # share of the usual 4% dielectric reflection on the photo-textured front
+
+
 def _export_mesh(name, mesh, appearance, lens_tint=None):
     """A copy in metres, carrying its material, and the texture for the front frame."""
     if name in (LEFT_LENS, RIGHT_LENS):
@@ -215,4 +274,11 @@ def export_model_glb(model, path, appearance=None):
     for name, mesh in model.components.items():
         scene.add_geometry(_export_mesh(name, mesh, appearance, model.lens_tint), node_name=name,
                            geom_name=name)
-    return write_glb(scene, Path(path))
+    extensions = None
+    if appearance is not None and FRONT_FRAME in model.components:
+        # The photo on the front already shows the studio's reflections; a full
+        # dielectric reflection on top would grey out black acetate (metal parts,
+        # being metallic, are unaffected by this extension).
+        extensions = {FRONT_FRAME: {"KHR_materials_specular": {
+            "specularFactor": PHOTO_SPECULAR_FACTOR}}}
+    return write_glb(scene, Path(path), extensions)

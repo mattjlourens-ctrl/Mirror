@@ -16,6 +16,7 @@ CHORD_TOLERANCE_CM of the curve.
 """
 import math
 
+import cv2
 import numpy as np
 import shapely
 import trimesh
@@ -25,6 +26,45 @@ from image_to_3d.errors import MeshBuildError
 CHORD_TOLERANCE_CM = 0.005    # largest gap between a face and the true curve
 ON_PLANE_TOLERANCE_CM = 1e-3
 REPEATED_POINT_CM = 1e-6      # outline points closer than this are one point  # closer than this counts as on a plane, avoiding slivers
+
+
+DEPTH_GRID_CM = 0.01          # raster resolution for measuring local width
+DEPTH_REACH_CM = 0.3          # a point takes the widest part of the frame within this reach
+DEPTH_BLEND_CM = 0.08         # transitions between thin and thick parts are this soft
+
+
+def local_depth(polygons_cm, depth_per_width, min_depth, max_depth):
+    """f(xy) -> rear-surface depth (cm) proportional to the frame's local width.
+
+    A thin metal rim is about as deep as it is wide; a broad acetate brow is
+    deeper. The width is twice the distance to the outline on the frame's
+    medial ridge, carried to the outline by taking the widest value within
+    DEPTH_REACH_CM, and the result is clamped to [min_depth, max_depth].
+    """
+    import shapely.affinity
+    from shapely.geometry import MultiPolygon
+    shape = MultiPolygon(polygons_cm) if len(polygons_cm) > 1 else polygons_cm[0]
+    min_x, min_y, max_x, max_y = shape.bounds
+    margin = DEPTH_REACH_CM + 2 * DEPTH_GRID_CM
+    origin = np.array((min_x - margin, max_y + margin))
+    width = int(math.ceil((max_x - min_x + 2 * margin) / DEPTH_GRID_CM))
+    height = int(math.ceil((max_y - min_y + 2 * margin) / DEPTH_GRID_CM))
+    raster = np.zeros((height, width), np.uint8)
+    to_px = lambda points: np.round((np.asarray(points)[:, :2] - origin) * (1, -1) / DEPTH_GRID_CM - 0.5)
+    for polygon in getattr(shape, "geoms", [shape]):
+        cv2.fillPoly(raster, [to_px(polygon.exterior.coords).astype(np.int32)], 255)
+        for ring in polygon.interiors:
+            cv2.fillPoly(raster, [to_px(ring.coords).astype(np.int32)], 0)
+    half = cv2.distanceTransform(raster, cv2.DIST_L2, 5) * DEPTH_GRID_CM
+    reach = 2 * round(DEPTH_REACH_CM / DEPTH_GRID_CM) + 1
+    widest = cv2.dilate(half, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (reach, reach)))
+    widest = cv2.GaussianBlur(widest, (0, 0), DEPTH_BLEND_CM / DEPTH_GRID_CM)
+    depth = np.clip(2 * widest * depth_per_width, min_depth, max_depth)
+
+    def at(xy):
+        pixels = np.clip(to_px(xy).astype(int), 0, (width - 1, height - 1))
+        return depth[pixels[:, 1], pixels[:, 0]]
+    return at
 
 
 def wrap_offset(x, frame_width, depth):
@@ -111,17 +151,23 @@ def _extrude_closed(polygon, thickness):
     return _extrude_polygon(cleaned.simplify(0, preserve_topology=True), thickness)
 
 
-def build_curved_frame(polygons_cm, thickness, depth, frame_width=None):
+def build_curved_frame(polygons_cm, thickness, depth, frame_width=None, depth_at=None):
     """Front frame mesh: front surface at Z = f(x), rear surface `thickness` behind it.
 
     frame_width -- the width the wrap curve spans; defaults to the polygons' own
                    width. Parts inside the frame (lenses) pass the frame's width
                    so they follow the same curve.
+    depth_at    -- optional f(xy) -> depth (cm, at most `thickness`) of the rear
+                   surface at each outline point (see local_depth); the front
+                   surface and the outline are unchanged.
     """
     mesh = trimesh.util.concatenate([_extrude_closed(polygon, thickness)
                                      for polygon in polygons_cm])
     vertices = mesh.vertices.copy()
     vertices[:, 2] -= thickness
+    if depth_at is not None:
+        rear = vertices[:, 2] < -thickness / 2
+        vertices[rear, 2] = -np.minimum(depth_at(vertices[rear]), thickness)
     faces = mesh.faces
     if frame_width is None:
         frame_width = np.ptp(vertices[:, 0])

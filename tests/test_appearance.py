@@ -13,7 +13,7 @@ from shapely.geometry import Point
 import trimesh
 
 from image_to_3d.appearance import (MaterialSettings, extract_appearance, frame_uvs,
-                                    textured_frame_mesh)
+                                    linear_factor, textured_frame_mesh)
 from image_to_3d.assembly import (FRONT_FRAME, LEFT_HINGE, LEFT_TEMPLE, RIGHT_TEMPLE,
                                   GlassesParameters, assemble_glasses, export_model_glb)
 from image_to_3d.errors import SegmentationError
@@ -325,8 +325,9 @@ class ExportTests(unittest.TestCase):
         self.assertIn("baseColorTexture", materials[FRONT_FRAME]["pbrMetallicRoughness"])
         temple = materials[LEFT_TEMPLE]["pbrMetallicRoughness"]
         self.assertNotIn("baseColorTexture", temple)
+        # glTF colour factors are linear light.
         np.testing.assert_allclose(np.array(temple["baseColorFactor"][:3]) * 255,
-                                   rgb(YELLOW), atol=3)
+                                   linear_factor(rgb(YELLOW)), atol=3)
         self.assertEqual(materials[LEFT_TEMPLE]["pbrMetallicRoughness"],
                          materials[RIGHT_TEMPLE]["pbrMetallicRoughness"])
 
@@ -334,7 +335,7 @@ class ExportTests(unittest.TestCase):
         _, materials = self.materials_by_node(self.export())
         hinge = materials[LEFT_HINGE]["pbrMetallicRoughness"]
         np.testing.assert_allclose(np.array(hinge["baseColorFactor"][:3]) * 255,
-                                   self.appearance.frame_color, atol=2)
+                                   linear_factor(self.appearance.frame_color), atol=2)
         self.assertEqual(hinge.get("metallicFactor", 1.0), 0.0)
         appearance, _ = appearance_of(frame_image(), settings=MaterialSettings(hinge_material="metal"))
         _, materials = self.materials_by_node(self.export("metal.glb", appearance))

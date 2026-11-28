@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as THREE from "three";
 import { CASES, FRAME_SIZE, OCCLUSION_CASES, OCCLUSION_POINTS_M, SAMPLE_MODEL_POINTS_M } from "./generated/pose-fixtures.ts";
-import { ANCHOR_CM, DEFAULT_OFFSET_CM, DEPTH_TOLERANCE_CM, OCCLUDER_VERTICES } from "./generated/web-ar-data.ts";
+import { ANCHOR_CM, DEFAULT_OFFSET_CM, DEPTH_TOLERANCE_CM, MODEL_POINTS, OCCLUDER_VERTICES, POSE_LANDMARK_IDS } from "./generated/web-ar-data.ts";
 import {
   FRONTAL_ROTATION,
   cameraIntrinsics,
@@ -249,4 +249,45 @@ test("occlusion behaves as expected on the face", () => {
   const side = poseOf(rotationFromEuler(75, 0, 0), [0, 0, 50]);
   assert.equal(occlusionAt(side, [0.04, -0.02, 0]).hidden, true, "far lens behind the nose");
   assert.equal(occlusionAt(side, [-0.072, 0, -0.06]).hidden, false, "near temple visible");
+});
+
+// Frame-to-face registration, independent of any generated model: a calibration
+// frame with lens centres 6.4 cm apart (glTF metres, X right, Y up) is drawn for
+// synthetic landmarks at known head poses. Facing the camera its lenses must sit on
+// the eyes (midpoints of the canonical eye corners 33/133 and 362/263), right lens on
+// the right eye. At every pose they must land where the true pose puts them; their
+// offset from the eyes then changes only by parallax, since lenses sit ~2 cm in front.
+test("calibration frame stays registered to the face across yaw, pitch and roll", () => {
+  const model: Vec3[] = [];
+  for (let i = 0; i < MODEL_POINTS.length; i += 3) model.push([MODEL_POINTS[i], MODEL_POINTS[i + 1], MODEL_POINTS[i + 2]]);
+  const at = (id: number) => model[POSE_LANDMARK_IDS.indexOf(id as (typeof POSE_LANDMARK_IDS)[number])];
+  const mid = (a: Vec3, b: Vec3): Vec3 => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
+  const eyes = [mid(at(33), at(133)), mid(at(362), at(263))].sort((a, b) => a[0] - b[0]);
+  const lenses: Vec3[] = [[-0.032, 0, 0], [0.032, 0, 0]];
+  const fit = autoFit({ lensCentersCm: [[-3.2, 0], [3.2, 0]] });
+  for (const [yaw, pitch, roll] of [[0, 0, 0], [-25, 0, 0], [25, 0, 0], [0, -15, 0], [0, 12, 0], [0, 0, 15], [-20, 10, -10]]) {
+    const translation: Vec3 = [1.5, 2, 55];
+    const truth = poseOf(rotationFromEuler(yaw, pitch, roll), translation);
+    const image = model.map((p) => projectCameraPoint(transformPoint(poseMatrix(truth), p), K)!);
+    const pose = estimateHeadPose(image, K);
+    assert.ok(pose, `pose at ${yaw}/${pitch}/${roll}`);
+    const [y, p, r] = eulerAngles(pose.rotation);
+    assert.ok(Math.abs(y - yaw) < 0.5 && Math.abs(p - pitch) < 0.5 && Math.abs(r - roll) < 0.5, `angles ${[y, p, r]}`);
+    const draw = (h: HeadPose) => lenses.map((l) => projectCameraPoint(transformPoint(multiply(poseMatrix(h), modelToFace(fit)), l), K)!);
+    const drawn = draw(pose);
+    draw(truth).forEach((t, i) => assert.ok(Math.hypot(drawn[i][0] - t[0], drawn[i][1] - t[1]) < 0.5, `lens ${i} off by ${drawn[i]} vs ${t}`));
+    // The lens line keeps the head's roll.
+    const tilt = (Math.atan2(drawn[1][1] - drawn[0][1], drawn[1][0] - drawn[0][0]) * 180) / Math.PI;
+    if (yaw === 0 && pitch === 0) assert.ok(Math.abs(tilt - roll) < 0.5, `tilt ${tilt} vs roll ${roll}`);
+    if (yaw || pitch || roll) continue;
+    const target = eyes.map((e) => projectCameraPoint(transformPoint(poseMatrix(truth), e), K)!);
+    const pxPerCm = K.fx / translation[2];
+    drawn.forEach((d, i) => assert.ok(Math.hypot(d[0] - target[i][0], d[1] - target[i][1]) / pxPerCm < 0.4,
+      `lens ${i} is ${d} but its eye is at ${target[i]}`));
+    // Scale: lens spacing follows eye spacing in true cm (lenses ~2 cm nearer the camera: a little larger).
+    const ratio = Math.hypot(drawn[1][0] - drawn[0][0], drawn[1][1] - drawn[0][1])
+      / Math.hypot(target[1][0] - target[0][0], target[1][1] - target[0][1]);
+    const expected = 6.4 / (eyes[1][0] - eyes[0][0]);
+    assert.ok(ratio > expected && ratio < expected * 1.07, `lens/eye spacing ${ratio} vs ${expected}`);
+  }
 });

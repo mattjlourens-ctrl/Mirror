@@ -72,14 +72,18 @@ def _on_material(polygons_cm, point):
 
 
 def estimate_hinge_anchor(polygons_cm, side, params=HingeParameters()):
-    """(x, y) on the frame where a hinge mounts: mid-height of the outermost end piece."""
+    """(x, y) on the frame where a hinge mounts: the outermost end piece's centre of area.
+
+    The area centre, not the middle of its bounding box: on a browline frame the
+    end zone holds the thick brow end and the start of a thin lower rim, and the
+    temple mounts on the brow end, which holds most of the material.
+    """
     bounds = MultiPolygon(polygons_cm).bounds
     outer_x = bounds[2] if side > 0 else bounds[0]
     band = HINGE_BAND_FRACTION * (bounds[2] - bounds[0])
     x_min, x_max = sorted((outer_x, outer_x - side * band))
     end_piece = MultiPolygon(polygons_cm).intersection(box(x_min, bounds[1], x_max, bounds[3]))
-    _, y_min, _, y_max = end_piece.bounds
-    return _on_material(polygons_cm, (outer_x - side * params.anchor_inset, (y_min + y_max) / 2))
+    return _on_material(polygons_cm, (outer_x - side * params.anchor_inset, end_piece.centroid.y))
 
 
 def _surface_normal(x, frame_width, depth):

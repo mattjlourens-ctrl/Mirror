@@ -68,7 +68,8 @@ class LoadGeneratedModelTests(TempDirTestCase):
         self.assertLess(model.part(RIGHT_TEMPLE).vertices[:, 2].min(), -10)
         self.assertLessEqual(model.part(FRONT_FRAME).vertices[:, 2].max(), 1e-5)
 
-    def test_materials_are_read_as_bgr(self):
+    def test_materials_are_read_as_bgr_in_srgb(self):
+        """glTF colour factors are linear; the renderer draws sRGB pixel values."""
         path = self.dir / "colored.glb"
         mesh = trimesh.creation.box((0.1, 0.1, 0.1))
         material = trimesh.visual.material.PBRMaterial(baseColorFactor=(200, 100, 50, 255),
@@ -77,7 +78,8 @@ class LoadGeneratedModelTests(TempDirTestCase):
         scene = trimesh.Scene()
         scene.add_geometry(mesh, node_name="box", geom_name="box")
         path.write_bytes(scene.export(file_type="glb"))
-        self.assertEqual(tuple(load_glasses_model(path).part("box").color_bgr), (50, 100, 200))
+        # Linear (200, 100, 50) / 255 is sRGB (229, 168, 122).
+        self.assertEqual(tuple(load_glasses_model(path).part("box").color_bgr), (122, 168, 229))
 
     def test_node_transforms_are_applied(self):
         path = self.dir / "moved.glb"
@@ -222,7 +224,8 @@ class TexturedModelTests(TempDirTestCase):
         temple = self.load().part(LEFT_TEMPLE)
         self.assertIsNone(temple.texture)
         self.assertIsNone(temple.uvs)
-        self.assertEqual(temple.color_bgr, tuple(self.appearance.temple_color[::-1]))
+        # Exported in linear light at 8 bits: back within a step or two in sRGB.
+        np.testing.assert_allclose(temple.color_bgr, self.appearance.temple_color[::-1], atol=2)
 
     def test_texture_factor_is_white_so_the_photo_is_unchanged(self):
         self.assertEqual(self.load().part(FRONT_FRAME).color_bgr, (255, 255, 255))

@@ -653,8 +653,12 @@ class CommandLineTests(SourceImageTestCase):
         for name in (LEFT_TEMPLE, RIGHT_TEMPLE):
             temple = scene.geometry[name]
             self.assertAlmostEqual(np.ptp(temple.vertices[:, 2]), 0.11, delta=0.001)
-            self.assertAlmostEqual(temple.extents[1], 0.007, places=6)
-            self.assertAlmostEqual(temple.extents[0], 0.003, places=6)
+            # The arm slopes down to the ear rest, so read width and thickness from
+            # its cross-section halfway along, not from its bounding box.
+            middle = temple.vertices[:, 2].min() + 0.5 * np.ptp(temple.vertices[:, 2])
+            section = temple.section(plane_origin=(0, 0, middle), plane_normal=(0, 0, 1)).vertices
+            self.assertAlmostEqual(np.ptp(section[:, 1]), 0.007, delta=2e-4)
+            self.assertAlmostEqual(np.ptp(section[:, 0]), 0.003, delta=2e-4)
 
     def test_side_flags_override_the_shared_value(self):
         scene, _ = self.complete("--temple-length", 12, "--right-temple-length", 15)

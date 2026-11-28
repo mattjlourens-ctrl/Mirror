@@ -292,6 +292,51 @@ class BackgroundEvidence:
         return clean_mask(mask)
 
 
+# ---- Edge refinement -------------------------------------------------------------
+
+FAINT_EDGE_CONTRAST = 0.35  # of the frame's contrast: fainter outline pixels may be shadow
+FAINT_EDGE_LOCAL = 0.4      # ...when also fainter than this share of the frame beside them
+FAINT_EDGE_REACH_PX = 7     # "beside": within this window
+FAINT_EDGE_BAND_PX = 4      # only this far in from the outline
+
+
+def trim_faint_edges(mask, evidence):
+    """The mask without the faint band a low threshold picks up beside thin rims, or None.
+
+    A threshold low enough to keep a thin, light rim closed also takes in its
+    soft shadow and anti-aliasing, which can double the rim's width. Outline
+    pixels are dropped when they are faint both against the frame's overall
+    contrast and against the frame material right beside them, and connect to
+    the backdrop (a shadow does; a highlight inside a rim doesn't). The mask's
+    skeleton always stays, so no rim breaks and no opening merges with another.
+    Returns None when nothing would change or the skeleton can't be computed.
+    """
+    if not hasattr(cv2, "ximgproc"):
+        return None
+    distance = evidence.distance
+    if distance.shape != mask.shape:
+        distance = cv2.resize(distance, mask.shape[::-1], interpolation=cv2.INTER_LINEAR)
+    solid = mask > 0
+    local = cv2.dilate(distance, cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (FAINT_EDGE_REACH_PX, FAINT_EDGE_REACH_PX)))
+    depth = cv2.distanceTransform(solid.astype(np.uint8), cv2.DIST_L2, 3)
+    faint = (solid & (depth <= FAINT_EDGE_BAND_PX)
+             & (distance < FAINT_EDGE_CONTRAST * evidence.contrast)
+             & (distance < FAINT_EDGE_LOCAL * local))
+    skeleton = cv2.ximgproc.thinning(mask, thinningType=cv2.ximgproc.THINNING_ZHANGSUEN) > 0
+    faint &= ~(cv2.dilate(skeleton.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)
+    # Only faint regions that touch the backdrop.
+    count, labels = cv2.connectedComponents(faint.astype(np.uint8), connectivity=8)
+    if count <= 1:
+        return None
+    outside = cv2.dilate((~solid).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    touching = np.unique(labels[faint & outside])
+    remove = np.isin(labels, touching[touching > 0])
+    if not remove.any():
+        return None
+    return clean_mask(np.where(solid & ~remove, 255, 0).astype(np.uint8))
+
+
 # ---- Repairs ------------------------------------------------------------------------
 
 LENS_EDGE_INSET_PX = 6

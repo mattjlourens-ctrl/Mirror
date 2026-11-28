@@ -10,7 +10,12 @@ What comes from the photo, and what is estimated
   reflections stretched across surfaces they never lit.
 - Temples take the typical colour of the frame's end pieces, where they attach.
   Hinges match the frame unless metal is chosen; a front view can't tell.
-- Roughness and metalness are settings, not measurements.
+- Metal and non-metal parts of the front are told apart in the photo (see
+  _metal_regions): thin parts that look like polished wire become metallic in a
+  metallic-roughness texture; everything else stays dielectric. Roughness values
+  are settings, not measurements.
+- Colour factors are written in linear light, as glTF specifies; the texture is
+  sRGB, as glTF specifies for colour textures.
 
 The texture
 -----------
@@ -39,6 +44,16 @@ END_PIECE_FRACTION = 0.12  # of the frame's width, at each side, for the temple 
 FRONT_NORMAL_Z = 0.5       # faces turned further from the viewer use the edge half
 
 METAL_COLOR = (170, 170, 175)
+# Metal detection on the front, as fractions of the frame's width in pixels or Lab units.
+THIN_PART_FRACTION = 0.015   # parts narrower than this can be wire (a brow is ~0.03)
+METAL_MIN_LIGHTNESS = 45     # L*: polished metal photographs light...
+METAL_MAX_CHROMA = 12        # ...and nearly neutral (gold and coloured wire are left alone)
+METAL_MIN_BANDING = 8        # L* std across a 5 px window: bright core between dark edges
+METAL_MIN_SHARE = 0.5        # of a thin region's pixels that must look like metal
+METAL_TEXTURE_ROUGHNESS = 0.55
+METAL_SPREAD_STEPS = 3      # rounds of growing metal into neighbouring thin, neutral pieces
+METAL_SPREAD_MIN_LIGHTNESS = 35
+METAL_MIN_FRAME_SHARE = 0.02
 PAD_COLOR = (225, 225, 215)
 
 
@@ -86,6 +101,23 @@ class FrameAppearance:
     frame_color: tuple     # RGB
     temple_color: tuple
     settings: MaterialSettings
+    metal: np.ndarray = None  # (2H, W) float 0..1, laid out like `texture`; None = no metal
+
+    def metallic_roughness(self):
+        """glTF metallic-roughness texture (G roughness, B metalness) for the front, or None.
+
+        Roughness is scaled against the material's roughnessFactor (frame_roughness),
+        which stays what renderers without the texture use.
+        """
+        if self.metal is None or not self.metal.any():
+            return None
+        factor = max(self.settings.frame_roughness, 1e-3)
+        roughness = (1 - self.metal) * self.settings.frame_roughness + self.metal * METAL_TEXTURE_ROUGHNESS
+        image = np.zeros((*self.metal.shape, 3), np.uint8)
+        image[..., 0] = 255  # occlusion channel, unused
+        image[..., 1] = np.clip(np.round(255 * roughness / factor), 0, 255)
+        image[..., 2] = np.round(255 * self.metal)
+        return image
 
     def uv_at(self, points_cm, front=True):
         """(N, 2) UVs for front-view positions, in the photo or the edge half."""
@@ -98,20 +130,21 @@ class FrameAppearance:
     def materials(self):
         """glTF PBR values per role ("front", "frame", "temple", "hinge", "pad")."""
         settings = self.settings
-        frame = dict(baseColorFactor=(*self.frame_color, 255), metallicFactor=0.0,
+        frame = dict(baseColorFactor=(*linear_factor(self.frame_color), 255), metallicFactor=0.0,
                      roughnessFactor=settings.frame_roughness)
         if settings.hinge_material == "metal":
-            hinge = dict(baseColorFactor=(*METAL_COLOR, 255), metallicFactor=0.9,
+            hinge = dict(baseColorFactor=(*linear_factor(METAL_COLOR), 255), metallicFactor=0.9,
                          roughnessFactor=settings.metal_roughness)
         else:
             hinge = frame
         return {
-            "front": dict(baseColorFactor=(255, 255, 255, 255), metallicFactor=0.0,
+            "front": dict(baseColorFactor=(255, 255, 255, 255),
+                          metallicFactor=0.0 if self.metallic_roughness() is None else 1.0,
                           roughnessFactor=settings.frame_roughness),
             "frame": frame,
-            "temple": dict(frame, baseColorFactor=(*self.temple_color, 255)),
+            "temple": dict(frame, baseColorFactor=(*linear_factor(self.temple_color), 255)),
             "hinge": hinge,
-            "pad": dict(baseColorFactor=(*PAD_COLOR, 255), metallicFactor=0.0,
+            "pad": dict(baseColorFactor=(*linear_factor(PAD_COLOR), 255), metallicFactor=0.0,
                         roughnessFactor=settings.pad_roughness),
         }
 
@@ -132,6 +165,86 @@ def _flatten_highlights(rgb, trusted):
     limit = np.percentile(lab[..., 0][trusted], HIGHLIGHT_PERCENTILE)
     lab[..., 0] = np.minimum(lab[..., 0], np.uint8(round(limit)))
     return cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
+
+
+def linear_factor(rgb):
+    """An sRGB colour (0-255) as a glTF colour factor: linear light, scaled to 0-255."""
+    return tuple(int(round(255 * value)) for value in srgb_to_linear(np.asarray(rgb, float) / 255.0))
+
+
+def _metal_regions(rgb, frame, frame_width_px):
+    """(H, W) float: 1 where the frame looks like polished metal wire, else 0.
+
+    Deterministic and conservative: only thin parts qualify, and a thin region
+    (e.g. one lower rim, or the bridge) is metal as a whole when most of its
+    pixels are light, nearly neutral and banded (a bright core between dark
+    edge lines, how a polished round wire photographs). Broad parts such as an
+    acetate brow never become metal, even where they carry highlights.
+    """
+    half = cv2.distanceTransform(frame.astype(np.uint8), cv2.DIST_L2, 5)
+    # Wide enough that a broad part's edge pixels see its interior (half the limit),
+    # no wider: a wider window let a rim's own shadow or a crossing make it "broad".
+    reach = 2 * max(1, math.ceil(THIN_PART_FRACTION * frame_width_px / 2)) + 1
+    widest = cv2.dilate(half, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (reach, reach)))
+    thin = frame & (2 * widest < THIN_PART_FRACTION * frame_width_px)
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    lightness = lab[..., 0] * 100 / 255
+    chroma = np.hypot(lab[..., 1] - 128, lab[..., 2] - 128)
+    mean = cv2.blur(lightness, (5, 5))
+    banding = np.sqrt(np.maximum(cv2.blur(lightness ** 2, (5, 5)) - mean ** 2, 0))
+    looks_metal = (cv2.blur(lightness, (7, 7)) > METAL_MIN_LIGHTNESS) & (chroma < METAL_MAX_CHROMA) \
+        & (banding > METAL_MIN_BANDING)
+    metal = np.zeros(frame.shape, np.float32)
+    count, labels = cv2.connectedComponents(thin.astype(np.uint8), connectivity=8)
+    regions = [labels == label for label in range(1, count)]
+    pending = []
+    for region in regions:
+        if region.sum() >= 20 and looks_metal[region].mean() >= METAL_MIN_SHARE:
+            metal[region] = 1.0
+        else:
+            pending.append(region)
+    if not metal.any():
+        return metal
+    # A rim split where a temple or nose-pad arm crossed it leaves short pieces whose
+    # own pixels are too few or too shadowed to vote; a neutral thin piece touching
+    # metal is the same wire.
+    # Black acetate is neutral too, so the piece must also be light enough to be wire.
+    neutral = (chroma < METAL_MAX_CHROMA) & (cv2.blur(lightness, (7, 7)) > METAL_SPREAD_MIN_LIGHTNESS)
+    for _ in range(METAL_SPREAD_STEPS):
+        near = cv2.dilate(metal, np.ones((5, 5), np.uint8)) > 0
+        grown = [index for index, region in enumerate(pending)
+                 if (region & near).any() and neutral[region].mean() >= METAL_MIN_SHARE]
+        if not grown:
+            break
+        for index in grown:
+            metal[pending[index]] = 1.0
+        pending = [region for index, region in enumerate(pending) if index not in grown]
+    # A metal rim or bridge is a real share of the front; a few light slivers on an
+    # acetate frame (a shadow fringe, a bevel highlight) are not metal parts.
+    if metal.sum() < METAL_MIN_FRAME_SHARE * frame.sum():
+        return np.zeros(frame.shape, np.float32)
+    # Wire edges next to a metal region are metal too; soften the boundary with acetate.
+    metal = np.maximum(metal, cv2.dilate(metal, np.ones((3, 3), np.uint8)) * frame)
+    return np.clip(cv2.GaussianBlur(metal, (0, 0), 1.0), 0, 1)
+
+
+def _plain_metal(rgb, photo, edges, metal):
+    """(photo, edges) with metal parts one uniform colour: the median of the wire.
+
+    A 1 mm wire is a few pixels of photo: a bright core, dark edge lines and
+    whatever was reflected. Stretched over the rim's front and walls that reads as
+    noise. Shine on metal comes from the renderer's environment reflections instead
+    (metallic texture, METAL_TEXTURE_ROUGHNESS), over one plain base colour.
+    """
+    core = metal > 0.5
+    if not core.any():
+        return photo, edges
+    silver = np.median(rgb[core], axis=0).astype(np.float32)
+    # Full strength over the whole part: the soft edge of the map would otherwise let
+    # the far-away colours a thin wire's texels were filled from show through.
+    weight = np.clip((metal[..., None].astype(np.float32) - 0.1) / 0.15, 0, 1)
+    plain = lambda image: np.clip(image * (1 - weight) + silver * weight, 0, 255).astype(np.uint8)
+    return plain(photo), plain(edges)
 
 
 def _median_color(rgb, where):
@@ -177,6 +290,10 @@ def extract_appearance(image, mask, polygons, frame_width, settings=MaterialSett
     rgb = cv2.cvtColor(np.ascontiguousarray(padded[rows, cols]), cv2.COLOR_BGR2RGB)
     photo = _nearest_trusted(rgb, trusted)
     edges = _flatten_highlights(photo, trusted)
+    metal = _metal_regions(rgb, crop_frame, xs.max() + 1 - xs.min())
+    if metal.any():
+        metal = _nearest_trusted(metal, crop_frame)  # filtering near the outline stays on the part
+        photo, edges = _plain_metal(rgb, photo, edges, metal)
 
     columns = np.arange(left, right)[None, :].repeat(bottom - top, axis=0)
     end_width = END_PIECE_FRACTION * (xs.max() + 1 - xs.min())
@@ -185,15 +302,19 @@ def extract_appearance(image, mask, polygons, frame_width, settings=MaterialSett
     temple_color = _median_color(edges, ends) if ends.any() else frame_color
 
     texture = np.vstack((photo, edges))
+    metal = np.vstack((metal, metal)) if metal.any() else None
     longest = max(texture.shape[:2])
     if longest > MAX_TEXTURE_SIZE_PX:
         factor = MAX_TEXTURE_SIZE_PX / longest
         size = (max(1, round(texture.shape[1] * factor)), max(2, 2 * round(photo.shape[0] * factor)))
         texture = cv2.resize(texture, size, interpolation=cv2.INTER_AREA)
+        if metal is not None:
+            metal = cv2.resize(metal, size, interpolation=cv2.INTER_AREA)
 
     return FrameAppearance(texture=texture, crop_origin=np.array((left, top)),
                            crop_size=np.array((right - left, bottom - top)), mapping=mapping,
-                           frame_color=frame_color, temple_color=temple_color, settings=settings)
+                           frame_color=frame_color, temple_color=temple_color, settings=settings,
+                           metal=metal)
 
 
 def frame_uvs(appearance, front_mesh):
@@ -224,8 +345,11 @@ def textured_frame_mesh(front_mesh, appearance):
     vertex_uvs = np.zeros((len(unique), 2))
     vertex_uvs[inverse] = uvs
     mesh = trimesh.Trimesh(front_mesh.vertices[unique[:, 0]], inverse.reshape(-1, 3), process=False)
+    metallic_roughness = appearance.metallic_roughness()
     material = trimesh.visual.material.PBRMaterial(
-        baseColorTexture=Image.fromarray(appearance.texture), **appearance.materials()["front"])
+        baseColorTexture=Image.fromarray(appearance.texture),
+        metallicRoughnessTexture=None if metallic_roughness is None else Image.fromarray(metallic_roughness),
+        **appearance.materials()["front"])
     mesh.visual = trimesh.visual.TextureVisuals(uv=vertex_uvs, material=material)
     return mesh
 

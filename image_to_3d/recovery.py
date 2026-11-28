@@ -20,13 +20,18 @@ from dataclasses import dataclass, field, replace
 import logging
 import time
 
+import numpy as np
+
 from image_to_3d.analysis import BACKGROUND, EVIDENCE, OPENINGS, analyze_silhouette
 from image_to_3d.arms import separate_temples
+from image_to_3d.lens_shape import fit_lens_openings
+from image_to_3d.metal_rims import regularize_metal_rims
 from image_to_3d.errors import (BackgroundSegmentationError, InsufficientFrameEvidenceError,
                                 LensOpeningsUnresolvedError, MeshBuildError, SegmentationError,
                                 UnsupportedImageError)
 from image_to_3d.pose import FRONTAL, estimate_pose, rectify, trim_unsupported_ends
 from image_to_3d.segmentation import (BackgroundEvidence, SegmentationConfig, carve_tinted_lenses,
+                                      trim_faint_edges,
                                       close_rim_gaps, find_dark_lenses, remove_opening_intrusions,
                                       segment_glasses)
 
@@ -74,6 +79,7 @@ class GenerationReport:
     stage_seconds: dict = field(default_factory=dict)
     failure_stage: str = ""
     notes: list = field(default_factory=list)
+    rectification: list = None  # photo -> rectified pixels (3x3), when the photo was rectified
     # Diagnostics only (tools/diagnose_photo.py): every candidate mask by name.
     record_masks: bool = False
     masks: dict = field(default_factory=dict, repr=False)
@@ -164,6 +170,7 @@ def select_silhouettes(image, segmentation=SegmentationConfig(adaptive_white=Tru
     search = _Search(image, opening_cleanup, report)
 
     standard = search.consider("standard", lambda: segment_glasses(image, segmentation))
+    evidence = None
     if not _settled(standard):
         model_started = time.perf_counter()
         try:
@@ -210,10 +217,17 @@ def select_silhouettes(image, segmentation=SegmentationConfig(adaptive_white=Tru
         report.failure_stage = "segmentation"
         raise UnsupportedImageError("The glasses are too small in the photo to trace", report=report)
 
+    started = time.perf_counter()
+    best = _refine_edges(best, evidence, report)
+    report.time("edges", started)
     if correct_pose:
         started = time.perf_counter()
         best = _correct_pose(best, report)
         report.time("pose", started)
+    started = time.perf_counter()
+    best = _fit_lenses(best, report)
+    best = _cap_metal_rims(best, report)
+    report.time("lenses", started)
     report.strategy = best.name
     report.texture_alignment = best.texture_alignment
     # The unprocessed silhouette stays available as the first fallback.
@@ -238,6 +252,78 @@ def _try_dark_lenses(search, image, name, mask):
     return settled
 
 
+MAX_EDGE_TRIM = 0.25  # share of the silhouette edge refinement may remove
+
+
+def _refine_edges(candidate, evidence, report):
+    """The candidate with faint shadow bands trimmed from its outline, when that is safe.
+
+    Only for silhouettes from the backdrop model's thresholds: those are the ones
+    low enough to take in a soft shadow. Alpha and plain white-threshold
+    silhouettes are left exactly as traced.
+    """
+    if "backdrop_" not in candidate.name:
+        return candidate
+    if evidence is None:
+        try:
+            evidence = BackgroundEvidence(candidate.image)
+        except SegmentationError:
+            return candidate
+    trimmed = trim_faint_edges(candidate.mask, evidence)
+    if trimmed is None:
+        return candidate
+    analysis = analyze_silhouette(trimmed)
+    name = f"edges_refined<{candidate.name}"
+    report.keep(name, trimmed)
+    report.attempts.append({"name": name, **analysis.summary()})
+    removed = 1 - np.count_nonzero(trimmed) / np.count_nonzero(candidate.mask)
+    if not (analysis.ok and len(analysis.problems) <= len(candidate.analysis.problems)
+            and analysis.symmetry >= candidate.analysis.symmetry - 0.01 and removed <= MAX_EDGE_TRIM):
+        report.notes.append("edge refinement would change the frame; kept the traced outline")
+        return candidate
+    report.notes.append(f"edge refinement removed {removed:.1%} of the silhouette (faint shadow bands)")
+    return Candidate(f"{candidate.name}+edges", candidate.image, trimmed, analysis,
+                     candidate.pose, candidate.texture_alignment)
+
+
+def _fit_lenses(candidate, report):
+    """Repair defects in the lens openings with fitted curves (lens_shape.py), if that stays sound."""
+    if candidate.analysis.pair is None:
+        return candidate
+    fitted = fit_lens_openings(candidate.mask, candidate.analysis.pair, candidate.image)
+    if fitted is None:
+        return candidate
+    analysis = analyze_silhouette(fitted.mask)
+    name = f"lenses_fitted<{candidate.name}"
+    report.keep(name, fitted.mask)
+    report.attempts.append({"name": name, **analysis.summary(), "lens_fit": fitted.evidence})
+    old = {problem.code for problem in candidate.analysis.problems}
+    if (not analysis.ok or {problem.code for problem in analysis.problems} - old
+            or analysis.symmetry < candidate.analysis.symmetry - 0.005):
+        report.notes.append("lens curve fitting would weaken the frame; kept the traced openings")
+        return candidate
+    report.notes.append(f"lens openings repaired with fitted curves ({fitted.evidence['changed_px']} px)")
+    return replace(candidate, name=f"{candidate.name}+lenses_fitted", mask=fitted.mask, analysis=analysis)
+
+
+def _cap_metal_rims(candidate, report):
+    """Trim swellings off thin metal rims (metal_rims.py), if the frame stays sound."""
+    capped = regularize_metal_rims(candidate.image, candidate.mask)
+    if capped is None:
+        return candidate
+    analysis = analyze_silhouette(capped.mask)
+    name = f"metal_capped<{candidate.name}"
+    report.keep(name, capped.mask)
+    report.attempts.append({"name": name, **analysis.summary(), "metal_rims": capped.evidence})
+    old = {problem.code for problem in candidate.analysis.problems}
+    if (not analysis.ok or {problem.code for problem in analysis.problems} - old
+            or analysis.symmetry < candidate.analysis.symmetry - 0.005):
+        report.notes.append("capping the metal rims would weaken the frame; kept them as traced")
+        return candidate
+    report.notes.append(f"metal rims capped at {capped.evidence['width_px']} px ({capped.evidence['changed_px']} px removed)")
+    return replace(candidate, name=f"{candidate.name}+metal_capped", mask=capped.mask, analysis=analysis)
+
+
 def _correct_pose(candidate, report):
     pose = estimate_pose(candidate.analysis)
     report.pose = pose.summary()
@@ -246,23 +332,29 @@ def _correct_pose(candidate, report):
         if warped is None:
             report.notes.append("rectification skipped: the view is too oblique for the planar model")
         else:
-            image, mask = warped
+            image, mask, homography = warped
             analysis = analyze_silhouette(mask)
             report.keep(f"rectified<{candidate.name}", mask)
             report.attempts.append({"name": f"rectified<{candidate.name}", **analysis.summary()})
             if analysis.ok and analysis.symmetry > candidate.analysis.symmetry:
                 candidate = Candidate(f"{candidate.name}+rectified", image, mask, analysis, pose, RECTIFIED)
+                report.rectification = homography.tolist()
             else:
                 report.notes.append("rectified silhouette was not better; kept as photographed")
                 report.pose = {**report.pose, "rectified": False}
 
-    trimmed = trim_unsupported_ends(candidate.mask, candidate.analysis)
-    if trimmed is not None:
+    for protect_rims in (False, True):
+        trimmed = trim_unsupported_ends(candidate.mask, candidate.analysis, protect_rims)
+        if trimmed is None:
+            break
+        name = f"trimmed<{candidate.name}" + ("|rims_kept" if protect_rims else "")
         analysis = analyze_silhouette(trimmed)
-        report.keep(f"trimmed<{candidate.name}", trimmed)
-        report.attempts.append({"name": f"trimmed<{candidate.name}", **analysis.summary()})
+        report.keep(name, trimmed)
+        report.attempts.append({"name": name, **analysis.summary()})
         if analysis.ok and analysis.score >= candidate.analysis.score:
-            candidate = replace(candidate, name=f"{candidate.name}+trimmed", mask=trimmed, analysis=analysis)
+            return replace(candidate, name=f"{candidate.name}+trimmed", mask=trimmed, analysis=analysis)
+        if analysis.pair is not None:
+            break  # the lenses survived; the trim was refused on its merits, not for a cut rim
     return candidate
 
 

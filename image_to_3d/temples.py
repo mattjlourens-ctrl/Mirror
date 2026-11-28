@@ -6,7 +6,8 @@ hinge with +X pointing away from the head (the left arm is mirrored at the end):
   hinge --------- first curve --------- ear bend ---- second curve ---- tip
 
 The two curves share a tangent at the bend, so the arm has no kink. The first
-stays level; the second drops by `ear_drop` and curves in by `curvature`.
+slopes down by `rest_drop` (0: level), from the hinge to where the arm rests on
+the ear; the second drops a further `ear_drop` and curves in by `curvature`.
 """
 from dataclasses import dataclass
 import math
@@ -40,10 +41,11 @@ class TempleParameters:
     curvature: float = 0.4      # how far the tip curves back in from the bend
     ear_drop: float = 1.5       # how far the tip falls below the hinge
     bend_fraction: float = 0.8  # where the ear bend starts, as a fraction of the reach
+    rest_drop: float = 0.0      # how far below the hinge the arm meets the ear
 
     def validate(self):
         values = (self.length, self.width, self.thickness, self.splay, self.curvature,
-                  self.ear_drop, self.bend_fraction)
+                  self.ear_drop, self.bend_fraction, self.rest_drop)
         if not all(math.isfinite(value) for value in values):
             raise ValueError("temple parameters must be finite numbers")
         if self.length <= 0:
@@ -55,6 +57,8 @@ class TempleParameters:
             raise ValueError("temple curvature must be between 0 and half the temple length")
         if not 0 <= self.ear_drop <= limit:
             raise ValueError("temple ear drop must be between 0 and half the temple length")
+        if not 0 <= self.rest_drop <= limit:
+            raise ValueError("temple rest drop must be between 0 and half the temple length")
         if abs(self.splay) > limit:
             raise ValueError("temple splay must be within half the temple length")
         if not 0.5 <= self.bend_fraction <= 0.95:
@@ -67,16 +71,17 @@ def _centerline_curves(params, reach):
     ear_z = reach - bend_z
     first_slope = params.splay / bend_z
     second_slope = -params.curvature / ear_z
+    fall = -params.rest_drop / bend_z
     # Sharing this direction at the bend keeps the two curves tangent there.
-    at_bend = np.array(((first_slope + second_slope) / 2, 0.0, -1.0))
+    at_bend = np.array(((first_slope + second_slope) / 2, fall, -1.0))
 
     hinge = np.zeros(3)
-    bend = np.array((params.splay, 0.0, -bend_z))
-    tip = np.array((params.splay - params.curvature, -params.ear_drop, -reach))
-    first = np.array((hinge, hinge + np.array((first_slope, 0.0, -1.0)) * bend_z / 3,
+    bend = np.array((params.splay, -params.rest_drop, -bend_z))
+    tip = np.array((params.splay - params.curvature, -params.rest_drop - params.ear_drop, -reach))
+    first = np.array((hinge, hinge + np.array((first_slope, fall, -1.0)) * bend_z / 3,
                       bend - at_bend * bend_z / 3, bend))
     # Ending on a slope 1.5x the average drop makes the arm hook down, not just slant.
-    at_tip = np.array((second_slope, -1.5 * params.ear_drop / ear_z, -1.0))
+    at_tip = np.array((second_slope, fall - 1.5 * params.ear_drop / ear_z, -1.0))
     second = np.array((bend, bend + at_bend * ear_z / 3, tip - at_tip * ear_z / 3, tip))
     return first, second
 

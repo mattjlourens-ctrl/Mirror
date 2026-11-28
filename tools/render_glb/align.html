@@ -1,0 +1,89 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>AR alignment harness</title>
+<script type="importmap">
+{ "imports": { "three": "/three/build/three.module.js", "three/examples/jsm/": "/three/examples/jsm/",
+               "@mediapipe/tasks-vision": "/mediapipe-js/vision_bundle.mjs" } }
+</script>
+<body style="margin:0">
+<script type="module">
+// Runs the website's own try-on maths on a still camera frame, step for step as
+// TryOnSession.process: mirror -> MediaPipe landmarks -> estimateHeadPose ->
+// autoFit -> glassesViewMatrix -> ArScene. Reports landmark and projected
+// positions in the displayed (mirrored) frame's pixels.
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { ArScene } from "/src/lib/ar/ar-scene.ts";
+import { autoFit, combineFits } from "/src/lib/ar/auto-fit.ts";
+import { detectFace, loadFaceLandmarker } from "/src/lib/ar/face-tracker.ts";
+import { cameraIntrinsics, estimateHeadPose, eulerAngles, imagePointsFromLandmarks } from "/src/lib/ar/pose.ts";
+import { NO_FIT, modelToFace, multiply, poseMatrix, projectCameraPoint, transformPoint } from "/src/lib/ar/transforms.ts";
+
+const TRACKING_WIDTH = 640;  // as try-on-session.ts
+const LANDMARKS = { irisA: 468, irisB: 473, outerA: 33, innerA: 133, innerB: 362, outerB: 263,
+                    bridge: 168, noseTop: 6, cheekA: 234, cheekB: 454, browA: 105, browB: 334 };
+
+async function image(url) {
+  const element = new Image();
+  element.src = url;
+  await element.decode();
+  return element;
+}
+
+async function align({ frameUrl, modelUrl, lensCentersCm, points, manualFit = NO_FIT, frames = 6 }) {
+  const source = await image(frameUrl);
+  const width = source.naturalWidth, height = source.naturalHeight;
+  const intrinsics = cameraIntrinsics(width, height);
+
+  // The tracking copy: mirrored, at most TRACKING_WIDTH wide.
+  const frame = document.createElement("canvas");
+  frame.width = Math.min(width, TRACKING_WIDTH);
+  frame.height = Math.round((frame.width * height) / width);
+  const ctx = frame.getContext("2d", { alpha: false });
+  ctx.setTransform(-1, 0, 0, 1, frame.width, 0);
+  ctx.drawImage(source, 0, 0, frame.width, frame.height);
+
+  const tracker = await loadFaceLandmarker();
+  let landmarks = null, pose = null;
+  for (let i = 0; i < frames; i++) {  // a few frames, as a live camera would give
+    landmarks = detectFace(tracker, frame, 1000 + i * 33);
+    if (landmarks) pose = estimateHeadPose(imagePointsFromLandmarks(landmarks, width, height), intrinsics, pose);
+  }
+  if (!landmarks || !pose) return { error: "no face or no pose" };
+
+  const fit = combineFits(autoFit(lensCentersCm ? { lensCentersCm } : null), manualFit);
+  const toCamera = multiply(poseMatrix(pose), modelToFace(fit));
+  const projected = {};
+  for (const [name, p] of Object.entries(points)) projected[name] = projectCameraPoint(transformPoint(toCamera, p), intrinsics);
+  const cameraPoints = {};
+  for (const [name, p] of Object.entries(points)) cameraPoints[name] = transformPoint(toCamera, p);
+
+  const marks = {};
+  for (const [name, id] of Object.entries(LANDMARKS)) marks[name] = [landmarks[id].x * width, landmarks[id].y * height, landmarks[id].z * width];
+
+  // Render exactly as the session does, at full frame size.
+  const canvas = document.createElement("canvas");
+  const scene = new ArScene(canvas);
+  scene.setViewport(width, height, intrinsics);
+  const model = (await new GLTFLoader().loadAsync(modelUrl)).scene;
+  scene.setModel(model);
+  scene.update(pose, fit);
+  scene.render();
+  const overlay = canvas.toDataURL("image/png");
+
+  // The displayed (mirrored) camera frame at full size, for compositing.
+  const shown = document.createElement("canvas");
+  shown.width = width; shown.height = height;
+  const sctx = shown.getContext("2d");
+  sctx.setTransform(-1, 0, 0, 1, width, 0);
+  sctx.drawImage(source, 0, 0, width, height);
+  const mirrored = shown.toDataURL("image/png");
+  scene.dispose();
+
+  return { width, height, intrinsics, fit, euler: eulerAngles(pose.rotation), translation: pose.translation,
+           poseError: pose.error, projected, cameraPoints, marks, overlay, mirrored,
+           allLandmarks: landmarks.map((l) => [l.x * width, l.y * height]) };
+}
+
+window.harness = { align };
+window.harnessReady = true;
+</script>

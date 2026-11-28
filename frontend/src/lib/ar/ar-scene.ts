@@ -10,6 +10,7 @@
 import * as THREE from "three";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { DEPTH_TOLERANCE_CM } from "./generated/web-ar-data.ts";
+import { applyStudioLighting } from "./lighting.ts";
 import { OCCLUDER_FRAGMENT_SHADER, OCCLUDER_VERTEX_SHADER, buildOccluder } from "./occluder.ts";
 import type { HeadPose, Intrinsics } from "./pose.ts";
 import { faceViewMatrix, glassesViewMatrix, projectionMatrix, type Fit, type Mat4 } from "./transforms.ts";
@@ -47,16 +48,7 @@ export class ArScene {
     this.renderer.setClearColor(0x000000, 0);
 
     // Soft studio light from a neutral room, plus a key light above the camera.
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    const room = new RoomEnvironment();
-    this.environment = pmrem.fromScene(room, 0.04).texture;
-    room.traverse((object) => object instanceof THREE.Mesh && object.geometry.dispose());
-    pmrem.dispose();
-    this.scene.environment = this.environment;
-    this.scene.environmentIntensity = 0.8;
-    const key = new THREE.DirectionalLight(0xffffff, 1.4);
-    key.position.set(0, 1, 0.6);
-    this.scene.add(key, new THREE.HemisphereLight(0xffffff, 0x8a8a8a, 0.9));
+    this.environment = applyStudioLighting(THREE, RoomEnvironment, this.renderer, this.scene);
 
     // Depth-only head: written before the glasses so they're tested against it.
     const { positions, indices } = buildOccluder();
